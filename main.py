@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import io
+import math
 import os
 import random
 from collections import defaultdict, deque
@@ -8,13 +9,23 @@ from typing import Deque, Dict, List, Optional, Tuple
 
 import discord
 from discord.ext import commands, tasks
+from dotenv import load_dotenv
 from PIL import Image, ImageDraw, ImageFont
+
+load_dotenv()
 
 # Token is provided at runtime via Railway environment variable: TOKEN
 TOKEN_ENV_VAR = "TOKEN"
+ALLOWED_ROLE_NAME = "high staff"
 
 
-def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
+def has_high_staff_role(member: discord.abc.User) -> bool:
+    if not isinstance(member, discord.Member):
+        return False
+    return any(role.name.strip().lower() == ALLOWED_ROLE_NAME for role in member.roles)
+
+
+def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     candidates = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf" if bold else "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
@@ -34,34 +45,40 @@ def generate_judge_gavel_image(case_id: int, defendant_name: str, verdict_text: 
     img = Image.new("RGB", (width, height), (12, 14, 18))
     draw = ImageDraw.Draw(img)
 
-    # Background waves in green and red over black
     for i in range(18):
         y_offset = 65 + i * 22
         pts_green = []
         pts_red = []
         for x in range(0, width + 20, 20):
-            yg = y_offset + int(14 * __import__("math").sin((x + i * 35) * 0.015))
-            yr = y_offset + 10 + int(12 * __import__("math").cos((x + i * 25) * 0.018))
+            yg = y_offset + int(14 * math.sin((x + i * 35) * 0.015))
+            yr = y_offset + 10 + int(12 * math.cos((x + i * 25) * 0.018))
             pts_green.append((x, yg))
             pts_red.append((x, yr))
         draw.line(pts_green, fill=(22, 140, 72), width=2)
         draw.line(pts_red, fill=(175, 38, 46), width=2)
 
-    # Panel frame
     draw.rounded_rectangle([36, 36, width - 36, height - 36], radius=24, outline=(220, 224, 232), width=3)
     draw.rounded_rectangle([54, 54, width - 54, height - 54], radius=18, fill=(15, 17, 22))
 
-    # Gavel emblem on the left (pure geometric vector drawing)
     gavel_cx, gavel_cy = 210, 250
     draw.ellipse([gavel_cx - 115, gavel_cy - 115, gavel_cx + 115, gavel_cy + 115], outline=(34, 197, 94), width=4)
     draw.ellipse([gavel_cx - 103, gavel_cy - 103, gavel_cx + 103, gavel_cy + 103], outline=(239, 68, 68), width=2)
 
-    # Gavel handle
     draw.line([gavel_cx - 55, gavel_cy + 58, gavel_cx + 58, gavel_cy - 55], fill=(212, 175, 55), width=18)
-    # Gavel head
-    draw.rounded_rectangle([gavel_cx - 75, gavel_cy - 52, gavel_cx + 12, gavel_cy + 12], radius=8, fill=(239, 68, 68), outline=(250, 250, 250), width=2)
-    # Sound block / base
-    draw.rounded_rectangle([gavel_cx - 15, gavel_cy + 55, gavel_cx + 85, gavel_cy + 82], radius=6, fill=(34, 197, 94), outline=(250, 250, 250), width=2)
+    draw.rounded_rectangle(
+        [gavel_cx - 75, gavel_cy - 52, gavel_cx + 12, gavel_cy + 12],
+        radius=8,
+        fill=(239, 68, 68),
+        outline=(250, 250, 250),
+        width=2,
+    )
+    draw.rounded_rectangle(
+        [gavel_cx - 15, gavel_cy + 55, gavel_cx + 85, gavel_cy + 82],
+        radius=6,
+        fill=(34, 197, 94),
+        outline=(250, 250, 250),
+        width=2,
+    )
 
     title_font = load_font(38, bold=True)
     sub_font = load_font(24, bold=True)
@@ -72,7 +89,11 @@ def generate_judge_gavel_image(case_id: int, defendant_name: str, verdict_text: 
     draw.text((365, 220), f"DEFENDANT: {defendant_name[:28]}", fill=(240, 240, 245), font=sub_font)
 
     status_label = f"VERDICT: {verdict_text}" if verdict_text else "STATUS: SESSION IN PROGRESS"
-    status_color = (34, 197, 94) if verdict_text == "BRIE / INNOCENT" else ((239, 68, 68) if verdict_text else (245, 158, 11))
+    status_color = (
+        (34, 197, 94)
+        if verdict_text == "BRIE / INNOCENT"
+        else ((239, 68, 68) if verdict_text else (245, 158, 11))
+    )
     draw.rounded_rectangle([365, 285, width - 85, 345], radius=10, fill=(24, 28, 36), outline=status_color, width=2)
     draw.text((385, 302), status_label, fill=status_color, font=sub_font)
 
@@ -93,14 +114,13 @@ async def generate_member_info_card(
     img = Image.new("RGB", (width, height), (10, 12, 16))
     draw = ImageDraw.Draw(img)
 
-    # Green and red wave bands on black background
     for band in range(22):
         base_y = 35 + band * 22
         green_points = []
         red_points = []
         for x in range(0, width + 25, 25):
-            yg = base_y + int(16 * __import__("math").sin((x + band * 30) * 0.014))
-            yr = base_y + 9 + int(14 * __import__("math").cos((x + band * 22) * 0.017))
+            yg = base_y + int(16 * math.sin((x + band * 30) * 0.014))
+            yr = base_y + 9 + int(14 * math.cos((x + band * 22) * 0.017))
             green_points.append((x, yg))
             red_points.append((x, yr))
         draw.line(green_points, fill=(24, 163, 74), width=2)
@@ -117,7 +137,6 @@ async def generate_member_info_card(
     draw.text((75, 68), "info member sudanship", fill=(255, 255, 255), font=header_font)
     draw.line([75, 118, width - 75, 118], fill=(34, 197, 94), width=2)
 
-    # Avatar box
     avatar_size = 170
     ax, ay = 75, 155
     draw.rounded_rectangle([ax - 6, ay - 6, ax + avatar_size + 6, ay + avatar_size + 6], radius=22, outline=(34, 197, 94), width=3)
@@ -136,7 +155,6 @@ async def generate_member_info_card(
     else:
         draw.rounded_rectangle([ax, ay, ax + avatar_size, ay + avatar_size], radius=18, fill=(30, 35, 45))
 
-    # Member details on the right of avatar
     info_x = 285
     display_name = member.display_name[:30]
     username_str = f"@{member.name}"[:30]
@@ -144,7 +162,6 @@ async def generate_member_info_card(
     draw.text((info_x, 155), f"MEMBER: {display_name}", fill=(255, 255, 255), font=name_font)
     draw.text((info_x, 198), f"USER: {username_str}  |  ID: {member.id}", fill=(180, 190, 205), font=meta_font)
 
-    # Chat bar (0 to 100)
     clamped_chat = max(0, min(100, chat_score))
     bar_x0, bar_y0, bar_x1, bar_y1 = info_x, 265, width - 85, 305
     draw.text((info_x, 232), f"CHAT ACTIVITY BAR: {clamped_chat}%", fill=(34, 197, 94), font=label_font)
@@ -157,7 +174,6 @@ async def generate_member_info_card(
             fill=(34, 197, 94),
         )
 
-    # Voice bar (0 to 100)
     clamped_voice = max(0, min(100, voice_score))
     vbar_y0, vbar_y1 = 365, 405
     draw.text((info_x, 332), f"VOICE ACTIVITY BAR: {clamped_voice}%", fill=(239, 68, 68), font=label_font)
@@ -170,7 +186,11 @@ async def generate_member_info_card(
             fill=(239, 68, 68),
         )
 
-    tier_label = "HIGHLY ACTIVE MEMBER" if max(clamped_chat, clamped_voice) >= 70 else ("REGULAR MEMBER" if max(clamped_chat, clamped_voice) >= 35 else "NEW / LOW ACTIVITY MEMBER")
+    tier_label = (
+        "HIGHLY ACTIVE MEMBER"
+        if max(clamped_chat, clamped_voice) >= 70
+        else ("REGULAR MEMBER" if max(clamped_chat, clamped_voice) >= 35 else "NEW / LOW ACTIVITY MEMBER")
+    )
     draw.text((75, 445), f"STATUS: {tier_label}", fill=(245, 245, 245), font=label_font)
 
     buf = io.BytesIO()
@@ -359,23 +379,19 @@ class BroadcastConfirmationView(discord.ui.View):
         self.message: Optional[discord.Message] = None
         self.resolved = False
 
-    def build_announcement_embed(self, guild: discord.Guild, author: discord.abc.User) -> discord.Embed:
-        embed = discord.Embed(
-            title="إعلان من إدارة السيرفر",
-            description=self.announcement_text,
-            color=discord.Color.blurple(),
-            timestamp=discord.utils.utcnow(),
-        )
-        embed.set_author(
-            name=str(author),
-            icon_url=author.display_avatar.url if author.display_avatar else None,
-        )
-        if guild.icon:
-            embed.set_thumbnail(url=guild.icon.url)
-        embed.set_footer(text=f"السيرفر: {guild.name}")
-        return embed
+    def build_plain_dm_text(self, guild: discord.Guild) -> str:
+        banner_url = guild.banner.url if guild.banner else None
+        if banner_url:
+            return f"{self.announcement_text}\n\n{banner_url}"
+        return self.announcement_text
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not has_high_staff_role(interaction.user):
+            await interaction.response.send_message(
+                "هذا الأمر مخصص لرول high staff فقط.",
+                ephemeral=True,
+            )
+            return False
         if interaction.user.id != self.author_id:
             await interaction.response.send_message(
                 "هذه الأزرار مخصصة لصاحب الأمر فقط.",
@@ -419,14 +435,11 @@ class BroadcastConfirmationView(discord.ui.View):
             view=self,
         )
 
-        announcement_embed = self.build_announcement_embed(guild, interaction.user)
+        plain_dm_message = self.build_plain_dm_text(guild)
 
         author_dm_status = "تم الإرسال بنجاح"
         try:
-            await interaction.user.send(
-                content="نسخة من الإعلان الذي بدأت بإرساله:",
-                embed=announcement_embed,
-            )
+            await interaction.user.send(content=plain_dm_message)
         except discord.Forbidden:
             author_dm_status = "تعذر الإرسال (الرسائل الخاصة مغلقة)"
         except discord.HTTPException as exc:
@@ -449,7 +462,7 @@ class BroadcastConfirmationView(discord.ui.View):
 
         for index, member in enumerate(targets):
             try:
-                await member.send(embed=announcement_embed)
+                await member.send(content=plain_dm_message)
                 success_count += 1
             except (discord.Forbidden, discord.HTTPException):
                 failed_count += 1
@@ -543,12 +556,10 @@ bot = commands.Bot(
     help_command=None,
 )
 
-# Recent active chat messages per channel: channel_id -> deque of (user_id, content, timestamp, jump_url)
 recent_channel_activity: Dict[int, Deque[Tuple[int, str, datetime.datetime, str]]] = defaultdict(
     lambda: deque(maxlen=40)
 )
 
-# Activity tracking per (guild_id, user_id)
 chat_msg_counts: Dict[Tuple[int, int], int] = defaultdict(int)
 voice_seconds_total: Dict[Tuple[int, int], int] = defaultdict(int)
 voice_join_times: Dict[Tuple[int, int], datetime.datetime] = {}
@@ -556,17 +567,18 @@ last_seen_times: Dict[Tuple[int, int], datetime.datetime] = {}
 last_message_records: Dict[Tuple[int, int], Tuple[str, datetime.datetime, int]] = {}
 radar_alerted_members: set[Tuple[int, int]] = set()
 
-# Court case archive & counter
 court_case_counter = 0
 court_records: Dict[int, dict] = {}
 
 
-def is_staff_member(member: discord.Member) -> bool:
-    perms = member.guild_permissions
-    if perms.administrator or perms.manage_guild or perms.moderate_members:
+def is_high_staff_check():
+    async def predicate(ctx: commands.Context) -> bool:
+        if not has_high_staff_role(ctx.author):
+            await ctx.send("هذا الأمر مخصص لرول high staff فقط.")
+            return False
         return True
-    role_names = {r.name.lower() for r in member.roles}
-    return any(k in role_names for k in ("admin", "moderator", "mod", "staff", "إدارة", "ادارة", "مشرف"))
+
+    return commands.check(predicate)
 
 
 def get_active_chat_candidates(
@@ -577,18 +589,16 @@ def get_active_chat_candidates(
     now = discord.utils.utcnow()
     seen_ids: List[int] = []
 
-    # First prioritize members who actually chatted recently in this channel
     for uid, _, ts, _ in reversed(recent_channel_activity[channel.id]):
         if uid in exclude_ids or uid in seen_ids:
             continue
-        if (now - ts).total_seconds() <= 3600:
+        if (now - ts).total_seconds() <= 7200:
             member = channel.guild.get_member(uid)
             if member is not None and not member.bot:
                 seen_ids.append(uid)
                 if len(seen_ids) >= needed:
                     break
 
-    # Fallback to other non-bot members present in guild if fewer than needed chatted in the last hour
     if len(seen_ids) < needed:
         for uid, _, _, _ in reversed(recent_channel_activity[channel.id]):
             if uid in exclude_ids or uid in seen_ids:
@@ -623,8 +633,8 @@ def compute_activity_bars(guild_id: int, member_id: int) -> Tuple[int, int]:
     msgs = chat_msg_counts.get((guild_id, member_id), 0)
     v_secs = voice_seconds_total.get((guild_id, member_id), 0)
 
-    max_msgs = max([10, * (v for (gid, _), v in chat_msg_counts.items() if gid == guild_id)])
-    max_voice = max([300, * (v for (gid, _), v in voice_seconds_total.items() if gid == guild_id)])
+    max_msgs = max([10, *(v for (gid, _), v in chat_msg_counts.items() if gid == guild_id)])
+    max_voice = max([300, *(v for (gid, _), v in voice_seconds_total.items() if gid == guild_id)])
 
     chat_pct = min(100, int((msgs / max_msgs) * 100)) if msgs > 0 else 5
     voice_pct = min(100, int((v_secs / max_voice) * 100)) if v_secs > 0 else 5
@@ -662,7 +672,6 @@ async def disappearance_radar_task() -> None:
         if target_channel is None:
             continue
 
-        # Find a notable/active member who was active previously but has been absent (>= 24h)
         candidates: List[Tuple[int, discord.Member, str]] = []
         for (gid, uid), msg_count in chat_msg_counts.items():
             if gid != guild.id or msg_count < 4:
@@ -683,7 +692,6 @@ async def disappearance_radar_task() -> None:
         if not candidates:
             continue
 
-        # Trigger once per run for the most active missing member so it is not spammy
         candidates.sort(key=lambda item: item[0], reverse=True)
         _, missing_member, last_text = candidates[0]
         radar_alerted_members.add((guild.id, missing_member.id))
@@ -693,8 +701,8 @@ async def disappearance_radar_task() -> None:
             snippet = snippet[:137] + "..."
 
         sudanese_message = (
-            f"رادار الخميس شغال يا {missing_member.mention} \n"
-            f"اخر رسالة كتبتها في الشات كانت: \"{snippet}\"\n"
+            f"رادار الخميس شغال يا {missing_member.mention}\n"
+            f'اخر رسالة كتبتها في الشات كانت: "{snippet}"\n'
             f"وينك اختفيت يا زول؟ الشات مشتاق لتفاعلك وحضورك ({date_key})."
         )
         try:
@@ -775,21 +783,27 @@ async def on_voice_state_update(
 
 @bot.event
 async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
-    if isinstance(error, commands.MissingPermissions):
-        await ctx.send("هذا الأمر متاح للأدمن فقط (`Administrator`).")
+    if isinstance(error, commands.CheckFailure):
+        return
+    elif isinstance(error, commands.MissingPermissions):
+        await ctx.send("هذا الأمر متاح لرول high staff فقط.")
     elif isinstance(error, commands.NoPrivateMessage):
         await ctx.send("لا يمكن استخدام هذا الأمر في الرسائل الخاصة.")
     elif isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send("يرجى كتابة نص الإعلان بعد الأمر، مثال: `-اعلان أهلاً بالجميع في السيرفر`")
+        await ctx.send("يرجى كتابة نص الإعلان بعد الأمر، مثال: -اعلان أهلاً بالجميع في السيرفر")
     elif isinstance(error, commands.CommandNotFound):
         return
+    elif isinstance(error, commands.MemberNotFound):
+        await ctx.send("لم يتم العثور على العضو الممنشن. تأكد من منشن عضو صحيح داخل السيرفر.")
     else:
-        print(f"Unhandled command error in '{ctx.command}': {error}")
-        await ctx.send("حدث خطأ أثناء تنفيذ الأمر.")
+        original = getattr(error, "original", error)
+        print(f"Unhandled command error in '{ctx.command}': {original}")
+        await ctx.send(f"حدث خطأ أثناء تنفيذ الأمر: {type(original).__name__}: {original}")
 
 
 @bot.command(name="فحص")
 @commands.guild_only()
+@is_high_staff_check()
 async def check_command(ctx: commands.Context) -> None:
     """فحص حالة البوت وتأخر الاستجابة ومعلومات السيرفر."""
     guild = ctx.guild
@@ -806,7 +820,7 @@ async def check_command(ctx: commands.Context) -> None:
     )
     embed.add_field(name="حالة البوت", value="متصل ويعمل", inline=True)
     embed.add_field(name="سرعة الاستجابة (Ping)", value=f"{latency_ms} ms", inline=True)
-    embed.add_field(name="البادئة", value="` - `", inline=True)
+    embed.add_field(name="البادئة", value="-", inline=True)
     embed.add_field(name="اسم السيرفر", value=guild.name, inline=True)
     embed.add_field(name="إجمالي الأعضاء", value=str(total_members), inline=True)
 
@@ -822,12 +836,12 @@ async def check_command(ctx: commands.Context) -> None:
 
 @bot.command(name="اعلان")
 @commands.guild_only()
-@commands.has_permissions(administrator=True)
+@is_high_staff_check()
 async def announce_command(ctx: commands.Context, *, message: str) -> None:
-    """معاينة إعلان بصيغة Embed مع أزرار تأكيد وإلغاء لمدة 120 ثانية."""
+    """معاينة إعلان نصي عادي مع أزرار تأكيد وإلغاء لمدة 120 ثانية."""
     cleaned_message = message.strip()
     if not cleaned_message:
-        await ctx.send("نص الإعلان فارغ. يرجى كتابة نص صحيح بعد الأمر `-اعلان`.")
+        await ctx.send("نص الإعلان فارغ. يرجى كتابة نص صحيح بعد الأمر -اعلان.")
         return
 
     view = BroadcastConfirmationView(
@@ -835,23 +849,20 @@ async def announce_command(ctx: commands.Context, *, message: str) -> None:
         announcement_text=cleaned_message,
         timeout=120.0,
     )
-    preview_embed = view.build_announcement_embed(ctx.guild, ctx.author)
-    preview_embed.title = f"معاينة الإعلان — {preview_embed.title}"
-    preview_embed.add_field(
-        name="ملاحظة",
-        value="لديك **120 ثانية** للضغط على **تأكيد الإرسال** أو **إلغاء**.",
-        inline=False,
-    )
+    preview_text = view.build_plain_dm_text(ctx.guild)
 
     view.message = await ctx.send(
-        content=f"معاينة الإعلان بواسطة {ctx.author.mention}:",
-        embed=preview_embed,
+        content=(
+            f"معاينة الإعلان بواسطة {ctx.author.mention} (لديك 120 ثانية للتأكيد أو الإلغاء):\n\n"
+            f"{preview_text}"
+        ),
         view=view,
     )
 
 
 @bot.command(name="محكمة")
 @commands.guild_only()
+@is_high_staff_check()
 async def court_command(
     ctx: commands.Context,
     defendant: Optional[discord.Member] = None,
@@ -859,17 +870,13 @@ async def court_command(
     *,
     reason: str = "مخالفة آداب الحديث في الشات",
 ) -> None:
-    """فتح جلسة محاكمة للإدارة فقط واختيار 3 أعضاء متفاعلين من الشات للأدوار."""
-    if not isinstance(ctx.author, discord.Member) or not is_staff_member(ctx.author):
-        await ctx.send("هذا الأمر مخصص للإدارة فقط.")
-        return
-
+    """فتح جلسة محاكمة لرول high staff فقط واختيار 3 أعضاء متفاعلين من الشات للأدوار."""
     if not isinstance(ctx.channel, discord.TextChannel):
         await ctx.send("يجب فتح جلسة المحكمة داخل قناة نصية في السيرفر.")
         return
 
     if defendant is None or defendant.bot:
-        await ctx.send("يرجى تحديد المتهم بمنشن صحيح، مثال: `-محكمة @العضو @المدعي كلام غير لائق`")
+        await ctx.send("يرجى تحديد المتهم بمنشن صحيح، مثال: -محكمة @العضو @المدعي كلام غير لائق")
         return
 
     actual_accuser = accuser if (accuser is not None and not accuser.bot) else ctx.author
@@ -936,11 +943,12 @@ async def court_command(
 
 @bot.command(name="info")
 @commands.guild_only()
+@is_high_staff_check()
 async def member_info_command(ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
     """عرض معلومات العضو مع صورة info member sudanship وشريط تفاعل الشات والفويس."""
     target = member if isinstance(member, discord.Member) else ctx.author
     if not isinstance(target, discord.Member):
-        await ctx.send("يرجى منشن عضو صحيح، مثال: `-info @العضو`")
+        await ctx.send("يرجى منشن عضو صحيح، مثال: -info @العضو")
         return
 
     chat_pct, voice_pct = compute_activity_bars(ctx.guild.id, target.id)
@@ -969,7 +977,6 @@ async def member_info_command(ctx: commands.Context, member: Optional[discord.Me
 
 
 def main() -> None:
-    # Configured in Railway -> Variables -> TOKEN
     raw_token = os.getenv(TOKEN_ENV_VAR)
     token = raw_token.strip().strip('"').strip("'") if raw_token else ""
     if not token:
