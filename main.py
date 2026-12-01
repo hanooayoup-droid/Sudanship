@@ -1,7 +1,7 @@
 import asyncio
 import datetime
-import glob
 import io
+import json
 import math
 import os
 import random
@@ -18,24 +18,28 @@ TOKEN_ENV_VAR = "TOKEN"
 ALLOWED_ROLE_NAME = "high staff"
 JAIL_CHANNEL_NAME = "jail-chat"
 JAIL_ROLE_NAME = "jail"
-CARD_TEMPLATE_CANDIDATES = [
-    "card_bg.png",
-    "card_bg.png.jpeg",
-    "card_bg.png.jpg",
-    "card_bg.jpg",
-    "card_bg.jpeg",
-]
+JAILED_ROLES_FILE = "jailed_roles.json"
 
 
-def resolve_card_template_path() -> str | None:
-    for candidate in CARD_TEMPLATE_CANDIDATES:
-        if os.path.exists(candidate) and os.path.isfile(candidate):
-            return candidate
-    matches = sorted(glob.glob("card_bg*"))
-    for match in matches:
-        if os.path.isfile(match):
-            return match
-    return None
+def load_jailed_roles() -> dict:
+    if not os.path.exists(JAILED_ROLES_FILE):
+        return {}
+    try:
+        with open(JAILED_ROLES_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            return {str(k): [int(r) for r in v] for k, v in raw.items() if isinstance(v, list)}
+    except Exception as exc:
+        print(f"Failed to load jailed roles: {exc}")
+    return {}
+
+
+def save_jailed_roles(data: dict) -> None:
+    try:
+        with open(JAILED_ROLES_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        print(f"Failed to save jailed roles: {exc}")
 
 
 def has_high_staff_role(member: discord.abc.User) -> bool:
@@ -71,25 +75,32 @@ def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
-def build_embedded_card_background(width: int = 1160, height: int = 470) -> Image.Image:
-    img = Image.new("RGB", (width, height), (15, 16, 19))
+def draw_centered_text(draw: ImageDraw.ImageDraw, cx: int, cy: int, text: str, font: ImageFont.ImageFont, fill) -> None:
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    draw.text((cx - tw // 2, cy - th // 2 - bbox[1]), text, fill=fill, font=font)
+
+
+def build_fresh_member_card_base(width: int = 1160, height: int = 470) -> Image.Image:
+    img = Image.new("RGB", (width, height), (14, 15, 18))
     draw = ImageDraw.Draw(img)
 
-    for layer in range(9):
-        y_base = 55 + layer * 44
+    for layer in range(10):
+        y_base = 48 + layer * 42
         pts = []
         for x in range(0, width + 32, 32):
             wave = (
-                int(26 * math.sin((x + layer * 65) * 0.0085))
-                + int(14 * math.cos((x - layer * 40) * 0.017))
+                int(24 * math.sin((x + layer * 70) * 0.008))
+                + int(12 * math.cos((x - layer * 35) * 0.016))
             )
             pts.append((x, y_base + wave))
-        shade = 24 + (layer % 4) * 5
+        shade = 22 + (layer % 4) * 5
         draw.line(pts, fill=(shade, shade + 1, shade + 3), width=3)
 
-    draw.ellipse([190, 22, 265, 97], fill=(32, 34, 39))
-    draw.polygon([(945, 72), (1022, 72), (983, 142)], fill=(48, 51, 57))
-    draw.polygon([(0, 395), (260, 250), (540, 365), (840, 230), (1160, 340), (1160, 470), (0, 470)], fill=(22, 24, 28))
+    draw.ellipse([190, 22, 265, 97], fill=(30, 32, 37))
+    draw.polygon([(945, 72), (1022, 72), (983, 142)], fill=(45, 48, 54))
+    draw.polygon([(0, 395), (260, 250), (540, 365), (840, 230), (1160, 340), (1160, 470), (0, 470)], fill=(20, 22, 26))
 
     frame_poly = [
         (12, 12),
@@ -100,7 +111,7 @@ def build_embedded_card_background(width: int = 1160, height: int = 470) -> Imag
         (1148, 458),
         (12, 458),
     ]
-    draw.polygon(frame_poly, fill=(28, 30, 35), outline=(228, 232, 240))
+    draw.polygon(frame_poly, fill=(26, 28, 33), outline=(228, 232, 240))
     draw.line([(12, 12), (988, 12), (1022, 54), (1092, 54), (1148, 110)], fill=(245, 247, 252), width=3)
 
     labels = ["invites", "inpublic", "deafen", "undeafen"]
@@ -114,21 +125,19 @@ def build_embedded_card_background(width: int = 1160, height: int = 470) -> Imag
         y_box = y_lbl + 28
         draw.rectangle([52, y_box, 256, y_box + 54], fill=(10, 11, 14), outline=(58, 62, 70), width=2)
 
-    draw.ellipse([323, 84, 547, 308], fill=(20, 22, 26), outline=(235, 238, 245), width=3)
+    draw.ellipse([323, 84, 547, 308], fill=(18, 20, 24), outline=(235, 238, 245), width=3)
 
     mic_x, mic_y = 636, 134
     draw.rounded_rectangle([mic_x, mic_y, mic_x + 28, mic_y + 44], radius=14, fill=(42, 45, 52), outline=(215, 220, 230), width=2)
     draw.arc([mic_x - 8, mic_y + 10, mic_x + 36, mic_y + 54], start=0, end=180, fill=(215, 220, 230), width=2)
     draw.line([(mic_x + 14, mic_y + 54), (mic_x + 14, mic_y + 66)], fill=(215, 220, 230), width=2)
     draw.line([(mic_x + 3, mic_y + 66), (mic_x + 25, mic_y + 66)], fill=(215, 220, 230), width=2)
-
     draw.rounded_rectangle([702, 150, 1086, 206], radius=28, fill=(14, 15, 19), outline=(72, 76, 86), width=2)
 
     ch_x, ch_y = 634, 282
     draw.rounded_rectangle([ch_x, ch_y, ch_x + 52, ch_y + 42], radius=10, fill=(65, 69, 78), outline=(145, 150, 162), width=2)
     draw.line([(ch_x + 11, ch_y + 15), (ch_x + 41, ch_y + 15)], fill=(235, 238, 245), width=2)
     draw.line([(ch_x + 11, ch_y + 26), (ch_x + 31, ch_y + 26)], fill=(235, 238, 245), width=2)
-
     draw.rounded_rectangle([702, 296, 1086, 352], radius=28, fill=(14, 15, 19), outline=(72, 76, 86), width=2)
 
     return img
@@ -147,31 +156,13 @@ async def generate_reference_style_card(
     chat_ex: int,
     chat_pct: int,
 ) -> discord.File:
-    template_path = resolve_card_template_path()
-    if template_path is not None:
-        try:
-            img = Image.open(template_path).convert("RGB")
-        except Exception:
-            img = build_embedded_card_background(1160, 470)
-    else:
-        img = build_embedded_card_background(1160, 470)
-
-    width, height = img.size
+    img = build_fresh_member_card_base(1160, 470)
     draw = ImageDraw.Draw(img)
 
-    sx = width / 1160.0
-    sy = height / 470.0
-
-    def px(x: float) -> int:
-        return int(round(x * sx))
-
-    def py(y: float) -> int:
-        return int(round(y * sy))
-
-    val_font = load_font(max(16, py(25)), bold=True)
-    name_font = load_font(max(16, py(23)), bold=True)
-    lvl_font = load_font(max(18, py(28)), bold=True)
-    ex_font = load_font(max(14, py(22)), bold=False)
+    val_font = load_font(25, bold=True)
+    name_font = load_font(23, bold=True)
+    lvl_font = load_font(28, bold=True)
+    ex_font = load_font(22, bold=False)
 
     left_vals = [
         str(invites_count),
@@ -179,20 +170,12 @@ async def generate_reference_style_card(
         str(deafen_mins),
         str(undeafen_mins),
     ]
-    start_y = 50
-    box_h = 54
-    gap_y = 106
-    box_center_x = px(154)
-
     for idx, val_str in enumerate(left_vals):
-        y_box = py(start_y + idx * gap_y)
-        bbox = draw.textbbox((0, 0), val_str, font=val_font)
-        tw = bbox[2] - bbox[0]
-        th = bbox[3] - bbox[1]
-        draw.text((box_center_x - tw // 2, y_box + py(box_h // 2) - th // 2), val_str, fill=(255, 255, 255), font=val_font)
+        y_box = 50 + idx * 106
+        draw_centered_text(draw, 154, y_box + 27, val_str, val_font, (255, 255, 255))
 
-    av_size = max(80, min(px(214), py(214)))
-    av_cx, av_cy = px(435), py(196)
+    av_size = 214
+    av_cx, av_cy = 435, 196
     av_x0, av_y0 = av_cx - av_size // 2, av_cy - av_size // 2
 
     avatar_img = None
@@ -207,14 +190,14 @@ async def generate_reference_style_card(
         ImageDraw.Draw(mask).ellipse([0, 0, av_size, av_size], fill=255)
         img.paste(avatar_img, (av_x0, av_y0), mask)
 
-    display_name = member.display_name[:20]
+    display_name = member.display_name[:22]
     nbbox = draw.textbbox((0, 0), display_name, font=name_font)
     nw = nbbox[2] - nbbox[0]
     nh = nbbox[3] - nbbox[1]
-    pill_w = max(px(170), nw + px(44))
-    pill_h = max(px(40), nh + px(18))
+    pill_w = max(176, nw + 44)
+    pill_h = max(42, nh + 18)
     pill_x0 = av_cx - pill_w // 2
-    pill_y0 = av_y0 + av_size + py(14)
+    pill_y0 = av_y0 + av_size + 14
     draw.rounded_rectangle(
         [pill_x0, pill_y0, pill_x0 + pill_w, pill_y0 + pill_h],
         radius=pill_h // 2,
@@ -222,28 +205,28 @@ async def generate_reference_style_card(
         outline=(235, 238, 245),
         width=2,
     )
-    draw.text((pill_x0 + (pill_w - nw) // 2, pill_y0 + (pill_h - nh) // 2 - 1), display_name, fill=(255, 255, 255), font=name_font)
+    draw_centered_text(draw, pill_x0 + pill_w // 2, pill_y0 + pill_h // 2, display_name, name_font, (255, 255, 255))
 
-    v_x0, v_y0, v_x1, v_y1 = px(704), py(152), px(1084), py(204)
+    v_x0, v_y0, v_x1, v_y1 = 704, 152, 1084, 204
     v_lvl_txt = f"{voice_lvl} lvl"
     v_ex_txt = f"ex: {voice_ex}"
-    draw.text((v_x0, v_y0 - py(42)), v_lvl_txt, fill=(255, 255, 255), font=lvl_font)
+    draw.text((v_x0, v_y0 - 42), v_lvl_txt, fill=(255, 255, 255), font=lvl_font)
     vex_bbox = draw.textbbox((0, 0), v_ex_txt, font=ex_font)
-    draw.text((v_x1 - (vex_bbox[2] - vex_bbox[0]), v_y0 - py(36)), v_ex_txt, fill=(240, 242, 248), font=ex_font)
-    v_fill_w = max(px(52), int(((v_x1 - v_x0 - 8) * max(5, min(100, voice_pct))) / 100))
+    draw.text((v_x1 - (vex_bbox[2] - vex_bbox[0]), v_y0 - 36), v_ex_txt, fill=(240, 242, 248), font=ex_font)
+    v_fill_w = max(52, int(((v_x1 - v_x0 - 8) * max(5, min(100, voice_pct))) / 100))
     draw.rounded_rectangle(
         [v_x0 + 4, v_y0 + 4, v_x0 + 4 + v_fill_w, v_y1 - 4],
         radius=max(10, (v_y1 - v_y0 - 8) // 2),
         fill=(118, 124, 136),
     )
 
-    c_x0, c_y0, c_x1, c_y1 = px(704), py(298), px(1084), py(350)
+    c_x0, c_y0, c_x1, c_y1 = 704, 298, 1084, 350
     c_lvl_txt = f"{chat_lvl} lvl"
     c_ex_txt = f"ex: {chat_ex}"
-    draw.text((c_x0, c_y0 - py(42)), c_lvl_txt, fill=(255, 255, 255), font=lvl_font)
+    draw.text((c_x0, c_y0 - 42), c_lvl_txt, fill=(255, 255, 255), font=lvl_font)
     cex_bbox = draw.textbbox((0, 0), c_ex_txt, font=ex_font)
-    draw.text((c_x1 - (cex_bbox[2] - cex_bbox[0]), c_y0 - py(36)), c_ex_txt, fill=(240, 242, 248), font=ex_font)
-    c_fill_w = max(px(52), int(((c_x1 - c_x0 - 8) * max(5, min(100, chat_pct))) / 100))
+    draw.text((c_x1 - (cex_bbox[2] - cex_bbox[0]), c_y0 - 36), c_ex_txt, fill=(240, 242, 248), font=ex_font)
+    c_fill_w = max(52, int(((c_x1 - c_x0 - 8) * max(5, min(100, chat_pct))) / 100))
     draw.rounded_rectangle(
         [c_x0 + 4, c_y0 + 4, c_x0 + 4 + c_fill_w, c_y1 - 4],
         radius=max(10, (c_y1 - c_y0 - 8) // 2),
@@ -561,7 +544,7 @@ invite_use_counts = defaultdict(int)
 last_seen_times = {}
 last_message_records = {}
 radar_alerted_members = set()
-jailed_saved_roles = {}
+jailed_saved_roles = load_jailed_roles()
 jail_prepared_guilds = set()
 court_case_counter = 0
 court_records = {}
@@ -725,6 +708,8 @@ async def before_radar_task() -> None:
 
 @bot.event
 async def on_ready() -> None:
+    global jailed_saved_roles
+    jailed_saved_roles = load_jailed_roles()
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
     if not disappearance_radar_task.is_running():
         disappearance_radar_task.start()
@@ -976,9 +961,10 @@ async def jail_command(ctx: commands.Context, member=None, *, reason: str = "م�
         r for r in target.roles
         if not r.is_default() and r.id != jail_role.id and r < guild.me.top_role
     ]
-    key = (guild.id, target.id)
+    key = f"{guild.id}:{target.id}"
     if removable_roles:
         jailed_saved_roles[key] = [r.id for r in removable_roles]
+        save_jailed_roles(jailed_saved_roles)
 
     try:
         if removable_roles:
@@ -996,18 +982,19 @@ async def jail_command(ctx: commands.Context, member=None, *, reason: str = "م�
         pass
 
 
-@bot.command(name="فك السجن")
+@bot.command(name="فك السجن", aliases=["فك_السجن", "فكسجن"])
 @commands.guild_only()
 @is_high_staff_check()
 async def unjail_command(ctx: commands.Context, member=None) -> None:
     target = resolve_target_member(ctx, member)
     guild = ctx.guild
-    key = (guild.id, target.id)
+    key = f"{guild.id}:{target.id}"
     jail_role = discord.utils.get(guild.roles, name=JAIL_ROLE_NAME)
 
     saved_ids = jailed_saved_roles.get(key, [])
     restored_count = 0
     skipped_higher_roles = 0
+    failed_roles = 0
 
     try:
         if jail_role is not None and jail_role in target.roles:
@@ -1021,17 +1008,26 @@ async def unjail_command(ctx: commands.Context, member=None) -> None:
                 skipped_higher_roles += 1
                 continue
             if role not in target.roles:
-                await target.add_roles(role, reason=f"إرجاع الرولات بعد فك السجن بواسطة {ctx.author}")
-                restored_count += 1
+                try:
+                    await target.add_roles(role, reason=f"إرجاع الرولات بعد فك السجن بواسطة {ctx.author}")
+                    restored_count += 1
+                except discord.Forbidden:
+                    failed_roles += 1
 
-        jailed_saved_roles.pop(key, None)
+        if key in jailed_saved_roles:
+            jailed_saved_roles.pop(key, None)
+            save_jailed_roles(jailed_saved_roles)
     except discord.Forbidden:
-        await ctx.send("تعذر إرجاع الرولات أو إزالة رول السجن. تأكد من صلاحية Manage Roles وترتيب رول البوت.")
+        await ctx.send("تعذر إزالة رول السجن. تأكد من صلاحية Manage Roles وترتيب رول البوت.")
         return
 
     msg = f"تم فك السجن عن {target.mention} وإزالة رول السجن وإرجاع رولاته ({restored_count} رول)."
+    if not saved_ids:
+        msg += " (ملاحظة: لم تكن هناك رولات محفوظة لهذا العضو مسبقاً)."
     if skipped_higher_roles > 0:
         msg += f" (تنبيه: تعذر إرجاع {skipped_higher_roles} رول لأن ترتيبها أعلى من رول البوت)."
+    if failed_roles > 0:
+        msg += f" (تنبيه: فشل إرجاع {failed_roles} رول بسبب الصلاحيات)."
     await ctx.send(msg)
 
 
