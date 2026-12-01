@@ -40,7 +40,11 @@ def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
-def generate_judge_gavel_image(case_id: int, defendant_name: str, verdict_text: Optional[str] = None) -> discord.File:
+def generate_judge_gavel_image(
+    case_id: int,
+    defendant_name: str,
+    verdict_text: Optional[str] = None,
+) -> discord.File:
     width, height = 960, 520
     img = Image.new("RGB", (width, height), (12, 14, 18))
     draw = ImageDraw.Draw(img)
@@ -97,7 +101,7 @@ def generate_judge_gavel_image(case_id: int, defendant_name: str, verdict_text: 
     draw.rounded_rectangle([365, 285, width - 85, 345], radius=10, fill=(24, 28, 36), outline=status_color, width=2)
     draw.text((385, 302), status_label, fill=status_color, font=sub_font)
 
-    draw.text((365, 385), "OFFICIAL JUDICIAL SEAL - NO EMOJIS", fill=(165, 172, 185), font=small_font)
+    draw.text((365, 385), "OFFICIAL JUDICIAL SEAL - SUDANSHIP", fill=(165, 172, 185), font=small_font)
 
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -197,6 +201,16 @@ async def generate_member_info_card(
     img.save(buf, format="PNG")
     buf.seek(0)
     return discord.File(buf, filename=f"info_{member.id}.png")
+
+
+async def build_banner_file_if_present(guild: discord.Guild) -> Optional[discord.File]:
+    if guild.banner is None:
+        return None
+    try:
+        banner_bytes = await guild.banner.replace(size=1024, format="png").read()
+        return discord.File(io.BytesIO(banner_bytes), filename="server_banner.png")
+    except Exception:
+        return None
 
 
 class TrialVoteView(discord.ui.View):
@@ -306,12 +320,20 @@ class TrialVoteView(discord.ui.View):
                 attachments=[gavel_file],
                 view=self,
             )
+        except discord.Forbidden:
+            summary_embed.set_image(url=None)
+            if self.message is not None:
+                await self.message.edit(
+                    content=f"تم إغلاق الجلسة رقم #{self.case_id:04d} وإصدار الحكم وتسجيل الملخص.",
+                    embed=summary_embed,
+                    attachments=[],
+                    view=self,
+                )
         except discord.HTTPException:
             if self.message is not None:
                 await self.message.edit(
                     content=f"تم إغلاق الجلسة رقم #{self.case_id:04d} وإصدار الحكم وتسجيل الملخص.",
                     embed=summary_embed,
-                    attachments=[gavel_file],
                     view=self,
                 )
         self.stop()
@@ -379,10 +401,7 @@ class BroadcastConfirmationView(discord.ui.View):
         self.message: Optional[discord.Message] = None
         self.resolved = False
 
-    def build_plain_dm_text(self, guild: discord.Guild) -> str:
-        banner_url = guild.banner.url if guild.banner else None
-        if banner_url:
-            return f"{self.announcement_text}\n\n{banner_url}"
+    def build_plain_dm_text(self) -> str:
         return self.announcement_text
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -435,11 +454,15 @@ class BroadcastConfirmationView(discord.ui.View):
             view=self,
         )
 
-        plain_dm_message = self.build_plain_dm_text(guild)
+        plain_dm_message = self.build_plain_dm_text()
 
         author_dm_status = "تم الإرسال بنجاح"
         try:
-            await interaction.user.send(content=plain_dm_message)
+            author_banner = await build_banner_file_if_present(guild)
+            if author_banner is not None:
+                await interaction.user.send(content=plain_dm_message, file=author_banner)
+            else:
+                await interaction.user.send(content=plain_dm_message)
         except discord.Forbidden:
             author_dm_status = "تعذر الإرسال (الرسائل الخاصة مغلقة)"
         except discord.HTTPException as exc:
@@ -462,7 +485,11 @@ class BroadcastConfirmationView(discord.ui.View):
 
         for index, member in enumerate(targets):
             try:
-                await member.send(content=plain_dm_message)
+                member_banner = await build_banner_file_if_present(guild)
+                if member_banner is not None:
+                    await member.send(content=plain_dm_message, file=member_banner)
+                else:
+                    await member.send(content=plain_dm_message)
                 success_count += 1
             except (discord.Forbidden, discord.HTTPException):
                 failed_count += 1
@@ -592,7 +619,7 @@ def get_active_chat_candidates(
     for uid, _, ts, _ in reversed(recent_channel_activity[channel.id]):
         if uid in exclude_ids or uid in seen_ids:
             continue
-        if (now - ts).total_seconds() <= 7200:
+        if (now - ts).total_seconds() <= 14400:
             member = channel.guild.get_member(uid)
             if member is not None and not member.bot:
                 seen_ids.append(uid)
@@ -849,7 +876,7 @@ async def announce_command(ctx: commands.Context, *, message: str) -> None:
         announcement_text=cleaned_message,
         timeout=120.0,
     )
-    preview_text = view.build_plain_dm_text(ctx.guild)
+    preview_text = view.build_plain_dm_text()
 
     view.message = await ctx.send(
         content=(
@@ -896,12 +923,6 @@ async def court_command(
     second_judge_member = panel[1]
     lawyer_member = panel[2]
 
-    gavel_file = generate_judge_gavel_image(
-        case_id=case_id,
-        defendant_name=defendant.display_name,
-        verdict_text=None,
-    )
-
     court_embed = discord.Embed(
         title=f"جلسة محكمة وعدالة — قضية رقم #{case_id:04d}",
         description="تم فتح جلسة المحاكمة رسمياً وتعيين الأدوار من متفاعلي الشات.",
@@ -914,7 +935,6 @@ async def court_command(
     court_embed.add_field(name="القاضي", value=second_judge_member.mention, inline=True)
     court_embed.add_field(name="المحامي المدافع عن المتهم", value=lawyer_member.mention, inline=True)
     court_embed.add_field(name="سبب الجلسة", value=reason.strip() or "مخالفة في الشات", inline=False)
-    court_embed.set_image(url=f"attachment://{gavel_file.filename}")
 
     view = TrialVoteView(
         case_id=case_id,
@@ -933,12 +953,27 @@ async def court_command(
         f"الحاكم: {judge_member.mention} | القاضي: {second_judge_member.mention} | "
         f"المحامي: {lawyer_member.mention} | المتهم: {defendant.mention}"
     )
-    view.message = await ctx.send(
-        content=mention_line,
-        embed=court_embed,
-        file=gavel_file,
-        view=view,
-    )
+
+    try:
+        gavel_file = generate_judge_gavel_image(
+            case_id=case_id,
+            defendant_name=defendant.display_name,
+            verdict_text=None,
+        )
+        court_embed.set_image(url=f"attachment://{gavel_file.filename}")
+        view.message = await ctx.send(
+            content=mention_line,
+            embed=court_embed,
+            file=gavel_file,
+            view=view,
+        )
+    except discord.Forbidden:
+        court_embed.set_image(url=None)
+        view.message = await ctx.send(
+            content=f"{mention_line}\nملاحظة: فعّل صلاحية Attach Files للبوت في القناة لإظهار صورة علامة القاضي.",
+            embed=court_embed,
+            view=view,
+        )
 
 
 @bot.command(name="info")
@@ -952,11 +987,6 @@ async def member_info_command(ctx: commands.Context, member: Optional[discord.Me
         return
 
     chat_pct, voice_pct = compute_activity_bars(ctx.guild.id, target.id)
-    card_file = await generate_member_info_card(
-        member=target,
-        chat_score=chat_pct,
-        voice_score=voice_pct,
-    )
 
     embed = discord.Embed(
         title="info member sudanship",
@@ -967,13 +997,25 @@ async def member_info_command(ctx: commands.Context, member: Optional[discord.Me
     embed.add_field(name="اسم المستخدم", value=str(target), inline=True)
     embed.add_field(name="تفاعل الشات", value=f"{chat_pct}%", inline=True)
     embed.add_field(name="تفاعل الفويس", value=f"{voice_pct}%", inline=True)
-    embed.set_image(url=f"attachment://{card_file.filename}")
 
-    await ctx.send(
-        content=f"{target.mention}",
-        embed=embed,
-        file=card_file,
-    )
+    try:
+        card_file = await generate_member_info_card(
+            member=target,
+            chat_score=chat_pct,
+            voice_score=voice_pct,
+        )
+        embed.set_image(url=f"attachment://{card_file.filename}")
+        await ctx.send(
+            content=f"{target.mention}",
+            embed=embed,
+            file=card_file,
+        )
+    except discord.Forbidden:
+        embed.set_image(url=None)
+        await ctx.send(
+            content=f"{target.mention}\nملاحظة: فعّل صلاحية Attach Files للبوت في القناة لإظهار بطاقة الصورة.",
+            embed=embed,
+        )
 
 
 def main() -> None:
