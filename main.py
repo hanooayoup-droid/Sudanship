@@ -1,10 +1,12 @@
 import asyncio
+import os
 from typing import Optional
 
 import discord
 from discord.ext import commands
 
-BOT_TOKEN = "MTU3NzE2ODAxNDg3MTEwNTU2Ng.GQRIXa.WQih_06GLLOosqssT9cT9VhhlMQfO871ssWTqU"
+# Token is provided at runtime via Railway environment variable: TOKEN
+TOKEN_ENV_VAR = "TOKEN"
 
 
 class BroadcastConfirmationView(discord.ui.View):
@@ -285,7 +287,13 @@ async def announce_command(ctx: commands.Context, *, message: str) -> None:
 
 
 def main() -> None:
-    token = BOT_TOKEN.strip().strip('"').strip("'")
+    # Configured in Railway -> Variables -> TOKEN
+    raw_token = os.getenv(TOKEN_ENV_VAR)
+    token = raw_token.strip().strip('"').strip("'") if raw_token else ""
+    if not token:
+        raise RuntimeError(
+            "Railway environment variable 'TOKEN' is missing or empty. Set TOKEN in Railway Variables."
+        )
     bot.run(token)
 
 
