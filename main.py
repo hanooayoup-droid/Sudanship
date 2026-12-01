@@ -17,6 +17,7 @@ load_dotenv()
 # Token is provided at runtime via Railway environment variable: TOKEN
 TOKEN_ENV_VAR = "TOKEN"
 ALLOWED_ROLE_NAME = "high staff"
+JAIL_CHANNEL_NAME = "jail-chat"
 
 
 def has_high_staff_role(member: discord.abc.User) -> bool:
@@ -40,167 +41,104 @@ def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
-def generate_judge_gavel_image(
-    case_id: int,
-    defendant_name: str,
-    verdict_text: Optional[str] = None,
-) -> discord.File:
-    width, height = 960, 520
-    img = Image.new("RGB", (width, height), (12, 14, 18))
-    draw = ImageDraw.Draw(img)
-
-    for i in range(18):
-        y_offset = 65 + i * 22
-        pts_green = []
-        pts_red = []
-        for x in range(0, width + 20, 20):
-            yg = y_offset + int(14 * math.sin((x + i * 35) * 0.015))
-            yr = y_offset + 10 + int(12 * math.cos((x + i * 25) * 0.018))
-            pts_green.append((x, yg))
-            pts_red.append((x, yr))
-        draw.line(pts_green, fill=(22, 140, 72), width=2)
-        draw.line(pts_red, fill=(175, 38, 46), width=2)
-
-    draw.rounded_rectangle([36, 36, width - 36, height - 36], radius=24, outline=(220, 224, 232), width=3)
-    draw.rounded_rectangle([54, 54, width - 54, height - 54], radius=18, fill=(15, 17, 22))
-
-    gavel_cx, gavel_cy = 210, 250
-    draw.ellipse([gavel_cx - 115, gavel_cy - 115, gavel_cx + 115, gavel_cy + 115], outline=(34, 197, 94), width=4)
-    draw.ellipse([gavel_cx - 103, gavel_cy - 103, gavel_cx + 103, gavel_cy + 103], outline=(239, 68, 68), width=2)
-
-    draw.line([gavel_cx - 55, gavel_cy + 58, gavel_cx + 58, gavel_cy - 55], fill=(212, 175, 55), width=18)
-    draw.rounded_rectangle(
-        [gavel_cx - 75, gavel_cy - 52, gavel_cx + 12, gavel_cy + 12],
-        radius=8,
-        fill=(239, 68, 68),
-        outline=(250, 250, 250),
-        width=2,
-    )
-    draw.rounded_rectangle(
-        [gavel_cx - 15, gavel_cy + 55, gavel_cx + 85, gavel_cy + 82],
-        radius=6,
-        fill=(34, 197, 94),
-        outline=(250, 250, 250),
-        width=2,
-    )
-
-    title_font = load_font(38, bold=True)
-    sub_font = load_font(24, bold=True)
-    small_font = load_font(20, bold=False)
-
-    draw.text((365, 105), "SUDANSHIP COURT & JUSTICE", fill=(255, 255, 255), font=title_font)
-    draw.text((365, 165), f"CASE FILE #{case_id:04d}", fill=(34, 197, 94), font=sub_font)
-    draw.text((365, 220), f"DEFENDANT: {defendant_name[:28]}", fill=(240, 240, 245), font=sub_font)
-
-    status_label = f"VERDICT: {verdict_text}" if verdict_text else "STATUS: SESSION IN PROGRESS"
-    status_color = (
-        (34, 197, 94)
-        if verdict_text == "BRIE / INNOCENT"
-        else ((239, 68, 68) if verdict_text else (245, 158, 11))
-    )
-    draw.rounded_rectangle([365, 285, width - 85, 345], radius=10, fill=(24, 28, 36), outline=status_color, width=2)
-    draw.text((385, 302), status_label, fill=status_color, font=sub_font)
-
-    draw.text((365, 385), "OFFICIAL JUDICIAL SEAL - SUDANSHIP", fill=(165, 172, 185), font=small_font)
-
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    buf.seek(0)
-    return discord.File(buf, filename=f"court_case_{case_id}.png")
-
-
-async def generate_member_info_card(
+async def generate_sudanship_rank_card(
     member: discord.Member,
-    chat_score: int,
-    voice_score: int,
+    chat_level: int,
+    chat_xp: int,
+    chat_next_xp: int,
+    chat_pct: int,
+    voice_level: int,
+    voice_xp: int,
+    voice_next_xp: int,
+    voice_pct: int,
+    voice_hours_label: str,
 ) -> discord.File:
-    width, height = 1040, 540
+    width, height = 1080, 500
     img = Image.new("RGB", (width, height), (10, 12, 16))
     draw = ImageDraw.Draw(img)
 
-    for band in range(22):
-        base_y = 35 + band * 22
-        green_points = []
-        red_points = []
+    # Sudan-themed green & red waves over black background
+    for band in range(20):
+        base_y = 25 + band * 24
+        green_pts = []
+        red_pts = []
         for x in range(0, width + 25, 25):
-            yg = base_y + int(16 * math.sin((x + band * 30) * 0.014))
-            yr = base_y + 9 + int(14 * math.cos((x + band * 22) * 0.017))
-            green_points.append((x, yg))
-            red_points.append((x, yr))
-        draw.line(green_points, fill=(24, 163, 74), width=2)
-        draw.line(red_points, fill=(185, 28, 28), width=2)
+            yg = base_y + int(15 * math.sin((x + band * 32) * 0.013))
+            yr = base_y + 9 + int(13 * math.cos((x + band * 24) * 0.016))
+            green_pts.append((x, yg))
+            red_pts.append((x, yr))
+        draw.line(green_pts, fill=(22, 155, 70), width=2)
+        draw.line(red_pts, fill=(185, 28, 28), width=2)
 
-    draw.rounded_rectangle([28, 28, width - 28, height - 28], radius=26, outline=(34, 197, 94), width=3)
-    draw.rounded_rectangle([42, 42, width - 42, height - 42], radius=20, fill=(14, 16, 21), outline=(239, 68, 68), width=2)
+    # Angled modern card container
+    outer_poly = [(55, 42), (1035, 28), (1015, 462), (35, 476)]
+    inner_poly = [(70, 56), (1018, 43), (1000, 447), (52, 460)]
+    draw.polygon(outer_poly, fill=(24, 28, 36), outline=(34, 197, 94))
+    draw.polygon(inner_poly, fill=(14, 17, 23), outline=(239, 68, 68))
 
-    header_font = load_font(34, bold=True)
-    name_font = load_font(30, bold=True)
-    label_font = load_font(22, bold=True)
-    meta_font = load_font(19, bold=False)
+    # Right side vertical stat badges inspired by modern profile cards
+    badges = [
+        ("LEVEL", f"{max(chat_level, voice_level)}"),
+        ("VOICE", voice_hours_label),
+        ("CHAT XP", f"{chat_xp}"),
+        ("VOICE XP", f"{voice_xp}"),
+    ]
+    bx0, by0 = 765, 82
+    for idx, (b_label, b_val) in enumerate(badges):
+        y_top = by0 + idx * 88
+        draw.rounded_rectangle([bx0, y_top, bx0 + 205, y_top + 72], radius=10, fill=(22, 26, 34), outline=(34, 197, 94) if idx % 2 == 0 else (239, 68, 68), width=2)
+        draw.text((bx0 + 14, y_top + 8), b_label, fill=(180, 190, 205), font=load_font(15, bold=True))
+        draw.text((bx0 + 14, y_top + 32), b_val[:16], fill=(255, 255, 255), font=load_font(22, bold=True))
 
-    draw.text((75, 68), "info member sudanship", fill=(255, 255, 255), font=header_font)
-    draw.line([75, 118, width - 75, 118], fill=(34, 197, 94), width=2)
-
-    avatar_size = 170
-    ax, ay = 75, 155
-    draw.rounded_rectangle([ax - 6, ay - 6, ax + avatar_size + 6, ay + avatar_size + 6], radius=22, outline=(34, 197, 94), width=3)
+    # Circular avatar
+    av_size = 154
+    av_x, av_y = 95, 88
+    draw.ellipse([av_x - 6, av_y - 6, av_x + av_size + 6, av_y + av_size + 6], outline=(34, 197, 94), width=4)
+    draw.ellipse([av_x - 11, av_y - 11, av_x + av_size + 11, av_y + av_size + 11], outline=(239, 68, 68), width=2)
 
     avatar_img: Optional[Image.Image] = None
     try:
         avatar_bytes = await member.display_avatar.replace(size=256, format="png").read()
-        avatar_img = Image.open(io.BytesIO(avatar_bytes)).convert("RGB").resize((avatar_size, avatar_size))
+        avatar_img = Image.open(io.BytesIO(avatar_bytes)).convert("RGB").resize((av_size, av_size))
     except Exception:
         avatar_img = None
 
     if avatar_img is not None:
-        mask = Image.new("L", (avatar_size, avatar_size), 0)
-        ImageDraw.Draw(mask).rounded_rectangle([0, 0, avatar_size, avatar_size], radius=18, fill=255)
-        img.paste(avatar_img, (ax, ay), mask)
+        mask = Image.new("L", (av_size, av_size), 0)
+        ImageDraw.Draw(mask).ellipse([0, 0, av_size, av_size], fill=255)
+        img.paste(avatar_img, (av_x, av_y), mask)
     else:
-        draw.rounded_rectangle([ax, ay, ax + avatar_size, ay + avatar_size], radius=18, fill=(30, 35, 45))
+        draw.ellipse([av_x, av_y, av_x + av_size, av_y + av_size], fill=(32, 38, 48))
 
-    info_x = 285
-    display_name = member.display_name[:30]
-    username_str = f"@{member.name}"[:30]
+    # Member name pill
+    name_text = member.display_name[:22]
+    draw.rounded_rectangle([85, 260, 345, 304], radius=12, fill=(24, 28, 36), outline=(255, 255, 255), width=2)
+    draw.text((100, 268), name_text, fill=(255, 255, 255), font=load_font(21, bold=True))
 
-    draw.text((info_x, 155), f"MEMBER: {display_name}", fill=(255, 255, 255), font=name_font)
-    draw.text((info_x, 198), f"USER: {username_str}  |  ID: {member.id}", fill=(180, 190, 205), font=meta_font)
+    # Voice level bar (red/green theme)
+    vx0, vy0, vx1, vy1 = 385, 118, 725, 152
+    draw.text((385, 82), f"VOICE LVL {voice_level}", fill=(255, 255, 255), font=load_font(26, bold=True))
+    draw.text((625, 90), f"xp: {voice_xp}/{voice_next_xp}", fill=(239, 68, 68), font=load_font(18, bold=True))
+    draw.rounded_rectangle([vx0, vy0, vx1, vy1], radius=16, fill=(26, 30, 38), outline=(255, 255, 255), width=2)
+    v_fill = max(14, int(((vx1 - vx0 - 6) * max(0, min(100, voice_pct))) / 100))
+    draw.rounded_rectangle([vx0 + 3, vy0 + 3, vx0 + 3 + v_fill, vy1 - 3], radius=13, fill=(239, 68, 68))
 
-    clamped_chat = max(0, min(100, chat_score))
-    bar_x0, bar_y0, bar_x1, bar_y1 = info_x, 265, width - 85, 305
-    draw.text((info_x, 232), f"CHAT ACTIVITY BAR: {clamped_chat}%", fill=(34, 197, 94), font=label_font)
-    draw.rounded_rectangle([bar_x0, bar_y0, bar_x1, bar_y1], radius=10, fill=(28, 32, 40), outline=(255, 255, 255), width=2)
-    fill_w_chat = int(((bar_x1 - bar_x0 - 6) * clamped_chat) / 100)
-    if fill_w_chat > 0:
-        draw.rounded_rectangle(
-            [bar_x0 + 3, bar_y0 + 3, bar_x0 + 3 + fill_w_chat, bar_y1 - 3],
-            radius=8,
-            fill=(34, 197, 94),
-        )
+    # Chat level bar
+    cx0, cy0, cx1, cy1 = 385, 245, 725, 279
+    draw.text((385, 209), f"CHAT LVL {chat_level}", fill=(255, 255, 255), font=load_font(26, bold=True))
+    draw.text((625, 217), f"xp: {chat_xp}/{chat_next_xp}", fill=(34, 197, 94), font=load_font(18, bold=True))
+    draw.rounded_rectangle([cx0, cy0, cx1, cy1], radius=16, fill=(26, 30, 38), outline=(255, 255, 255), width=2)
+    c_fill = max(14, int(((cx1 - cx0 - 6) * max(0, min(100, chat_pct))) / 100))
+    draw.rounded_rectangle([cx0 + 3, cy0 + 3, cx0 + 3 + c_fill, cy1 - 3], radius=13, fill=(34, 197, 94))
 
-    clamped_voice = max(0, min(100, voice_score))
-    vbar_y0, vbar_y1 = 365, 405
-    draw.text((info_x, 332), f"VOICE ACTIVITY BAR: {clamped_voice}%", fill=(239, 68, 68), font=label_font)
-    draw.rounded_rectangle([bar_x0, vbar_y0, bar_x1, vbar_y1], radius=10, fill=(28, 32, 40), outline=(255, 255, 255), width=2)
-    fill_w_voice = int(((bar_x1 - bar_x0 - 6) * clamped_voice) / 100)
-    if fill_w_voice > 0:
-        draw.rounded_rectangle(
-            [bar_x0 + 3, vbar_y0 + 3, bar_x0 + 3 + fill_w_voice, vbar_y1 - 3],
-            radius=8,
-            fill=(239, 68, 68),
-        )
-
-    tier_label = (
-        "HIGHLY ACTIVE MEMBER"
-        if max(clamped_chat, clamped_voice) >= 70
-        else ("REGULAR MEMBER" if max(clamped_chat, clamped_voice) >= 35 else "NEW / LOW ACTIVITY MEMBER")
-    )
-    draw.text((75, 445), f"STATUS: {tier_label}", fill=(245, 245, 245), font=label_font)
+    # Footer smart server status line
+    draw.text((95, 365), "SUDANSHIP SMART RANK & SERVER RADAR", fill=(34, 197, 94), font=load_font(20, bold=True))
+    draw.text((95, 398), f"@{member.name[:24]}  |  ID: {member.id}", fill=(175, 185, 200), font=load_font(17, bold=False))
 
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     buf.seek(0)
-    return discord.File(buf, filename=f"info_{member.id}.png")
+    return discord.File(buf, filename=f"rank_{member.id}.png")
 
 
 async def build_banner_file_if_present(guild: discord.Guild) -> Optional[discord.File]:
@@ -214,7 +152,7 @@ async def build_banner_file_if_present(guild: discord.Guild) -> Optional[discord
 
 
 class TrialVoteView(discord.ui.View):
-    """أزرار تصويت بدون إيموجيات (مذنب / برئ) وإصدار الحكم مع تسجيل ملخص الجلسة."""
+    """أزرار تصويت بدون إيموجيات (مذنب / برئ) وإصدار الحكم مع تسجيل ملخص الجلسة بدون صور."""
 
     def __init__(
         self,
@@ -262,15 +200,12 @@ class TrialVoteView(discord.ui.View):
 
         if guilty_votes > innocent_votes:
             verdict_label = "مذنب"
-            image_verdict = "MUDHNIB / GUILTY"
             verdict_color = discord.Color.red()
         elif innocent_votes > guilty_votes:
             verdict_label = "برئ"
-            image_verdict = "BRIE / INNOCENT"
             verdict_color = discord.Color.green()
         else:
             verdict_label = "برئ (تعادل الأصوات - الشك يفسر لصالح المتهم)"
-            image_verdict = "BRIE / INNOCENT"
             verdict_color = discord.Color.gold()
 
         summary_embed = discord.Embed(
@@ -306,29 +241,13 @@ class TrialVoteView(discord.ui.View):
             "timestamp": discord.utils.utcnow().isoformat(),
         }
 
-        gavel_file = generate_judge_gavel_image(
-            case_id=self.case_id,
-            defendant_name=self.defendant.display_name,
-            verdict_text=image_verdict,
-        )
-        summary_embed.set_image(url=f"attachment://{gavel_file.filename}")
-
         try:
             await interaction.response.edit_message(
                 content=f"تم إغلاق الجلسة رقم #{self.case_id:04d} وإصدار الحكم وتسجيل الملخص.",
                 embed=summary_embed,
-                attachments=[gavel_file],
+                attachments=[],
                 view=self,
             )
-        except discord.Forbidden:
-            summary_embed.set_image(url=None)
-            if self.message is not None:
-                await self.message.edit(
-                    content=f"تم إغلاق الجلسة رقم #{self.case_id:04d} وإصدار الحكم وتسجيل الملخص.",
-                    embed=summary_embed,
-                    attachments=[],
-                    view=self,
-                )
         except discord.HTTPException:
             if self.message is not None:
                 await self.message.edit(
@@ -584,7 +503,7 @@ bot = commands.Bot(
 )
 
 recent_channel_activity: Dict[int, Deque[Tuple[int, str, datetime.datetime, str]]] = defaultdict(
-    lambda: deque(maxlen=40)
+    lambda: deque(maxlen=50)
 )
 
 chat_msg_counts: Dict[Tuple[int, int], int] = defaultdict(int)
@@ -656,16 +575,44 @@ def get_active_chat_candidates(
     return result
 
 
-def compute_activity_bars(guild_id: int, member_id: int) -> Tuple[int, int]:
+def compute_level_and_xp(guild_id: int, member_id: int) -> Tuple[int, int, int, int, int, int, int, int, str]:
     msgs = chat_msg_counts.get((guild_id, member_id), 0)
     v_secs = voice_seconds_total.get((guild_id, member_id), 0)
 
-    max_msgs = max([10, *(v for (gid, _), v in chat_msg_counts.items() if gid == guild_id)])
-    max_voice = max([300, *(v for (gid, _), v in voice_seconds_total.items() if gid == guild_id)])
+    active_key = (guild_id, member_id)
+    if active_key in voice_join_times:
+        v_secs += max(0, int((discord.utils.utcnow() - voice_join_times[active_key]).total_seconds()))
 
-    chat_pct = min(100, int((msgs / max_msgs) * 100)) if msgs > 0 else 5
-    voice_pct = min(100, int((v_secs / max_voice) * 100)) if v_secs > 0 else 5
-    return chat_pct, voice_pct
+    chat_xp_total = msgs * 25
+    chat_level = max(1, (chat_xp_total // 250) + 1)
+    chat_xp_in_lvl = chat_xp_total % 250
+    chat_next_xp = 250
+    chat_pct = max(4, min(100, int((chat_xp_in_lvl / chat_next_xp) * 100)))
+
+    # 1 hour of voice = 60 XP; level up every 300 XP (5 hours per level)
+    voice_xp_total = (v_secs // 60)
+    voice_level = max(1, (voice_xp_total // 300) + 1)
+    voice_xp_in_lvl = voice_xp_total % 300
+    voice_next_xp = 300
+    voice_pct = max(4, min(100, int((voice_xp_in_lvl / voice_next_xp) * 100)))
+
+    hours_float = v_secs / 3600.0
+    if hours_float >= 1.0:
+        voice_hours_label = f"{int(hours_float)}h"
+    else:
+        voice_hours_label = f"{v_secs // 60}m"
+
+    return (
+        chat_level,
+        chat_xp_in_lvl,
+        chat_next_xp,
+        chat_pct,
+        voice_level,
+        voice_xp_in_lvl,
+        voice_next_xp,
+        voice_pct,
+        voice_hours_label,
+    )
 
 
 def get_current_thursday_info() -> Tuple[bool, str]:
@@ -817,7 +764,9 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError) 
     elif isinstance(error, commands.NoPrivateMessage):
         await ctx.send("لا يمكن استخدام هذا الأمر في الرسائل الخاصة.")
     elif isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send("يرجى كتابة نص الإعلان بعد الأمر، مثال: -اعلان أهلاً بالجميع في السيرفر")
+        await ctx.send("يرجى إدخال الوسائط المطلوبة للأمر بشكل صحيح.")
+    elif isinstance(error, commands.BadArgument):
+        await ctx.send("تأكد من كتابة المنشن أو الرقم بشكل صحيح.")
     elif isinstance(error, commands.CommandNotFound):
         return
     elif isinstance(error, commands.MemberNotFound):
@@ -954,68 +903,114 @@ async def court_command(
         f"المحامي: {lawyer_member.mention} | المتهم: {defendant.mention}"
     )
 
-    try:
-        gavel_file = generate_judge_gavel_image(
-            case_id=case_id,
-            defendant_name=defendant.display_name,
-            verdict_text=None,
-        )
-        court_embed.set_image(url=f"attachment://{gavel_file.filename}")
-        view.message = await ctx.send(
-            content=mention_line,
-            embed=court_embed,
-            file=gavel_file,
-            view=view,
-        )
-    except discord.Forbidden:
-        court_embed.set_image(url=None)
-        view.message = await ctx.send(
-            content=f"{mention_line}\nملاحظة: فعّل صلاحية Attach Files للبوت في القناة لإظهار صورة علامة القاضي.",
-            embed=court_embed,
-            view=view,
-        )
+    view.message = await ctx.send(
+        content=mention_line,
+        embed=court_embed,
+        view=view,
+    )
 
 
 @bot.command(name="info")
 @commands.guild_only()
 @is_high_staff_check()
 async def member_info_command(ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
-    """عرض معلومات العضو مع صورة info member sudanship وشريط تفاعل الشات والفويس."""
+    """عرض بطاقة المستوى والنشاط للعضو مرتبطة باللفل ونشاط الشات والفويس."""
     target = member if isinstance(member, discord.Member) else ctx.author
     if not isinstance(target, discord.Member):
         await ctx.send("يرجى منشن عضو صحيح، مثال: -info @العضو")
         return
 
-    chat_pct, voice_pct = compute_activity_bars(ctx.guild.id, target.id)
+    (
+        chat_level,
+        chat_xp,
+        chat_next_xp,
+        chat_pct,
+        voice_level,
+        voice_xp,
+        voice_next_xp,
+        voice_pct,
+        voice_hours_label,
+    ) = compute_level_and_xp(ctx.guild.id, target.id)
 
-    embed = discord.Embed(
-        title="info member sudanship",
-        description=f"العضو: {target.mention}",
-        color=discord.Color.green(),
-        timestamp=discord.utils.utcnow(),
+    card_file = await generate_sudanship_rank_card(
+        member=target,
+        chat_level=chat_level,
+        chat_xp=chat_xp,
+        chat_next_xp=chat_next_xp,
+        chat_pct=chat_pct,
+        voice_level=voice_level,
+        voice_xp=voice_xp,
+        voice_next_xp=voice_next_xp,
+        voice_pct=voice_pct,
+        voice_hours_label=voice_hours_label,
     )
-    embed.add_field(name="اسم المستخدم", value=str(target), inline=True)
-    embed.add_field(name="تفاعل الشات", value=f"{chat_pct}%", inline=True)
-    embed.add_field(name="تفاعل الفويس", value=f"{voice_pct}%", inline=True)
+
+    await ctx.send(
+        content=f"{target.mention}",
+        file=card_file,
+    )
+
+
+@bot.command(name="مسح")
+@commands.guild_only()
+@is_high_staff_check()
+async def clear_command(ctx: commands.Context, amount: int) -> None:
+    """حذف عدد محدد من الرسائل وتنظيف القناة."""
+    if not isinstance(ctx.channel, discord.TextChannel):
+        await ctx.send("هذا الأمر يعمل في القنوات النصية فقط.")
+        return
+
+    if amount < 1 or amount > 100:
+        await ctx.send("حدد عدداً صحيحاً من 1 إلى 100، مثال: -مسح 15")
+        return
 
     try:
-        card_file = await generate_member_info_card(
-            member=target,
-            chat_score=chat_pct,
-            voice_score=voice_pct,
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+    deleted = await ctx.channel.purge(limit=amount)
+    notice = await ctx.send(f"تم حذف {len(deleted)} رسالة وتنظيف الشات.")
+    await asyncio.sleep(4)
+    try:
+        await notice.delete()
+    except discord.HTTPException:
+        pass
+
+
+@bot.command(name="سجن")
+@commands.guild_only()
+@is_high_staff_check()
+async def jail_command(ctx: commands.Context, member: discord.Member, *, reason: str = "مخالفة قوانين السيرفر") -> None:
+    """نقل العضو إلى قناة jail-chat."""
+    jail_channel = discord.utils.get(ctx.guild.text_channels, name=JAIL_CHANNEL_NAME)
+    if jail_channel is None:
+        await ctx.send(f"لم يتم العثور على قناة باسم {JAIL_CHANNEL_NAME} في السيرفر.")
+        return
+
+    try:
+        await jail_channel.send(
+            content=f"{member.mention} تم نقلك إلى {jail_channel.mention} بواسطة {ctx.author.mention}.\nالسبب: {reason}"
         )
-        embed.set_image(url=f"attachment://{card_file.filename}")
-        await ctx.send(
-            content=f"{target.mention}",
-            embed=embed,
-            file=card_file,
-        )
+        await ctx.send(f"تم نقل {member.mention} إلى {jail_channel.mention}.")
     except discord.Forbidden:
-        embed.set_image(url=None)
-        await ctx.send(
-            content=f"{target.mention}\nملاحظة: فعّل صلاحية Attach Files للبوت في القناة لإظهار بطاقة الصورة.",
-            embed=embed,
-        )
+        await ctx.send("ليس لدى البوت صلاحية إرسال رسائل في قناة jail-chat.")
+
+
+@bot.command(name="ميوت")
+@commands.guild_only()
+@is_high_staff_check()
+async def voice_mute_command(ctx: commands.Context, member: discord.Member, *, reason: str = "كتم صوتي إداري") -> None:
+    """كتم العضو صوتياً في الفويس."""
+    if member.voice is None or member.voice.channel is None:
+        await ctx.send(f"{member.mention} غير متصل بقناة صوتية حالياً.")
+        return
+
+    try:
+        await member.edit(mute=True, reason=reason)
+        await ctx.send(f"تم عمل ميوت صوتي لـ {member.mention} في الفويس. السبب: {reason}")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Mute Members لكتم العضو في الفويس.")
 
 
 def main() -> None:
