@@ -21,7 +21,7 @@ class BroadcastConfirmationView(discord.ui.View):
 
     def build_announcement_embed(self, guild: discord.Guild, author: discord.abc.User) -> discord.Embed:
         embed = discord.Embed(
-            title="📢 إعلان من إدارة السيرفر",
+            title="إعلان من إدارة السيرفر",
             description=self.announcement_text,
             color=discord.Color.blurple(),
             timestamp=discord.utils.utcnow(),
@@ -38,7 +38,7 @@ class BroadcastConfirmationView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author_id:
             await interaction.response.send_message(
-                "❌ هذه الأزرار مخصصة لصاحب الأمر فقط.",
+                "هذه الأزرار مخصصة لصاحب الأمر فقط.",
                 ephemeral=True,
             )
             return False
@@ -54,7 +54,7 @@ class BroadcastConfirmationView(discord.ui.View):
             except discord.HTTPException:
                 pass
 
-    @discord.ui.button(label="تأكيد الإرسال", style=discord.ButtonStyle.success, emoji="✅")
+    @discord.ui.button(label="تأكيد الإرسال", style=discord.ButtonStyle.success)
     async def confirm_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
@@ -68,14 +68,14 @@ class BroadcastConfirmationView(discord.ui.View):
         guild = interaction.guild
         if guild is None:
             await interaction.response.send_message(
-                "❌ يجب استخدام هذا الأمر داخل سيرفر.",
+                "يجب استخدام هذا الأمر داخل سيرفر.",
                 ephemeral=True,
             )
             self.stop()
             return
 
         await interaction.response.edit_message(
-            content="⏳ جاري إرسال النسخة الخاصة لك والبدء بإرسال الإعلان للأعضاء...",
+            content="جاري إرسال النسخة الخاصة لك والبدء بإرسال الإعلان للأعضاء...",
             view=self,
         )
 
@@ -84,7 +84,7 @@ class BroadcastConfirmationView(discord.ui.View):
         author_dm_status = "تم الإرسال بنجاح"
         try:
             await interaction.user.send(
-                content="📩 نسخة من الإعلان الذي بدأت بإرساله:",
+                content="نسخة من الإعلان الذي بدأت بإرساله:",
                 embed=announcement_embed,
             )
         except discord.Forbidden:
@@ -118,7 +118,7 @@ class BroadcastConfirmationView(discord.ui.View):
                 await asyncio.sleep(1.2)
 
         report_embed = discord.Embed(
-            title="📊 تقرير إرسال الإعلان",
+            title="تقرير إرسال الإعلان",
             color=discord.Color.green() if failed_count == 0 else discord.Color.orange(),
             timestamp=discord.utils.utcnow(),
         )
@@ -130,7 +130,7 @@ class BroadcastConfirmationView(discord.ui.View):
         if self.message is not None:
             try:
                 await self.message.edit(
-                    content="✅ اكتملت عملية الإرسال.",
+                    content="اكتملت عملية الإرسال.",
                     embed=report_embed,
                     view=self,
                 )
@@ -141,7 +141,7 @@ class BroadcastConfirmationView(discord.ui.View):
 
         self.stop()
 
-    @discord.ui.button(label="إلغاء", style=discord.ButtonStyle.danger, emoji="✖️")
+    @discord.ui.button(label="إلغاء", style=discord.ButtonStyle.danger)
     async def cancel_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
@@ -153,7 +153,7 @@ class BroadcastConfirmationView(discord.ui.View):
         await self._disable_all_items()
 
         cancel_embed = discord.Embed(
-            title="🚫 تم إلغاء الإعلان",
+            title="تم إلغاء الإعلان",
             description="تم إلغاء عملية إرسال الإعلان بواسطة صاحب الأمر.",
             color=discord.Color.red(),
             timestamp=discord.utils.utcnow(),
@@ -177,7 +177,7 @@ class BroadcastConfirmationView(discord.ui.View):
 
         if self.message is not None:
             timeout_embed = discord.Embed(
-                title="⌛ انتهت مهلة التأكيد",
+                title="انتهت مهلة التأكيد",
                 description="انتهت مدة 120 ثانية دون تأكيد، وتم إلغاء الإعلان تلقائياً.",
                 color=discord.Color.light_grey(),
                 timestamp=discord.utils.utcnow(),
@@ -212,16 +212,16 @@ async def on_ready() -> None:
 @bot.event
 async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
     if isinstance(error, commands.MissingPermissions):
-        await ctx.send("❌ هذا الأمر متاح للأدمن فقط (`Administrator`).")
+        await ctx.send("هذا الأمر متاح للأدمن فقط (`Administrator`).")
     elif isinstance(error, commands.NoPrivateMessage):
-        await ctx.send("❌ لا يمكن استخدام هذا الأمر في الرسائل الخاصة.")
+        await ctx.send("لا يمكن استخدام هذا الأمر في الرسائل الخاصة.")
     elif isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send("⚠️ يرجى كتابة نص الإعلان بعد الأمر، مثال: `-اعلان أهلاً بالجميع في السيرفر`")
+        await ctx.send("يرجى كتابة نص الإعلان بعد الأمر، مثال: `-اعلان أهلاً بالجميع في السيرفر`")
     elif isinstance(error, commands.CommandNotFound):
         return
     else:
         print(f"Unhandled command error in '{ctx.command}': {error}")
-        await ctx.send("⚠️ حدث خطأ أثناء تنفيذ الأمر.")
+        await ctx.send("حدث خطأ أثناء تنفيذ الأمر.")
 
 
 @bot.command(name="فحص")
@@ -236,11 +236,11 @@ async def check_command(ctx: commands.Context) -> None:
     bot_count = sum(1 for m in guild.members if m.bot) if guild.members else None
 
     embed = discord.Embed(
-        title="🩺 فحص حالة البوت والسيرفر",
+        title="فحص حالة البوت والسيرفر",
         color=discord.Color.green(),
         timestamp=discord.utils.utcnow(),
     )
-    embed.add_field(name="حالة البوت", value="متصل ويعمل ✅", inline=True)
+    embed.add_field(name="حالة البوت", value="متصل ويعمل", inline=True)
     embed.add_field(name="سرعة الاستجابة (Ping)", value=f"{latency_ms} ms", inline=True)
     embed.add_field(name="البادئة", value="` - `", inline=True)
     embed.add_field(name="اسم السيرفر", value=guild.name, inline=True)
@@ -263,7 +263,7 @@ async def announce_command(ctx: commands.Context, *, message: str) -> None:
     """معاينة إعلان بصيغة Embed مع أزرار تأكيد وإلغاء لمدة 120 ثانية."""
     cleaned_message = message.strip()
     if not cleaned_message:
-        await ctx.send("⚠️ نص الإعلان فارغ. يرجى كتابة نص صحيح بعد الأمر `-اعلان`.")
+        await ctx.send("نص الإعلان فارغ. يرجى كتابة نص صحيح بعد الأمر `-اعلان`.")
         return
 
     view = BroadcastConfirmationView(
@@ -272,7 +272,7 @@ async def announce_command(ctx: commands.Context, *, message: str) -> None:
         timeout=120.0,
     )
     preview_embed = view.build_announcement_embed(ctx.guild, ctx.author)
-    preview_embed.title = f"🔍 معاينة الإعلان — {preview_embed.title}"
+    preview_embed.title = f"معاينة الإعلان — {preview_embed.title}"
     preview_embed.add_field(
         name="ملاحظة",
         value="لديك **120 ثانية** للضغط على **تأكيد الإرسال** أو **إلغاء**.",
