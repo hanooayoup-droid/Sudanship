@@ -148,4 +148,4 @@ async def broadcast_cmd(ctx: commands.Context, *, message_text: str = None):
         if member.id == ctx.author.id:
             continue
         try:
-            await member.send(e
+            await member.send(embed=embed)
