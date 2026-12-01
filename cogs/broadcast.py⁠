@@ -52,7 +52,6 @@ class BroadcastCog(commands.Cog):
         for member in guild.members:
             if member.bot:
                 continue
-            # يشمل النشطين فعلياً والـ Offline كذلك طالما عضو حقيقي في السيرفر
             if member.status in (
                 discord.Status.online,
                 discord.Status.idle,
@@ -92,7 +91,7 @@ class BroadcastCog(commands.Cog):
             targets=targets,
         )
 
-        preview_msg = await ctx.reply(
+        await ctx.reply(
             content=(
                 f"**معاينة الإعلان** (الأعضاء المستهدفون في الخاص: `{len(targets)}`):\n"
                 "اضغط **تأكيد الإرسال** للبدء أو **إلغاء** للتراجع."
@@ -111,13 +110,11 @@ class BroadcastCog(commands.Cog):
         sent_count = 0
         failed_count = 0
 
-        # 1. إرسال نسخة للمرسل أولاً كمعاينة نهائية في الخاص
         try:
             await ctx.author.send(content="🔹 **نسخة المعاينة الخاصة بيك قبل إرسالها للبقية:**", embed=embed)
         except discord.Forbidden:
             await ctx.send("⚠️ ما قدرت أرسل ليك نسخة في الخاص (تأكد إنك فاتح الرسائل الخاصة)، لكن بكمل إرسال للبقية.")
 
-        # 2. إرسال متدرج للأعضاء لتجنب Rate Limits
         for member in targets:
             if member.id == ctx.author.id:
                 continue
@@ -133,4 +130,7 @@ class BroadcastCog(commands.Cog):
             color=discord.Color.green(),
         )
         report_embed.add_field(name="وصلهم الإعلان ✅", value=str(sent_count), inline=True)
-        report_embed.add_field(name="تعذر وصوله (DM مقفول/خطأ) ⚠️",
+        report_embed.add_field(name="تعذر وصوله (DM مقفول/خطأ) ⚠️", value=str(failed_count), inline=True)
+        report_embed.add_field(name="الإجمالي المستهدف", value=str(len(targets)), inline=True)
+
+        await ctx.send(content=f"{ctx.author.mention} انتهى إرسال الإع
