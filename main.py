@@ -1,59 +1,47 @@
+import os
 import asyncio
 import logging
-import os
-from pathlib import Path
-
 import discord
 from discord.ext import commands
-from dotenv import load_dotenv
-
-load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
 
 intents = discord.Intents.default()
+intents.message_content = True
 intents.members = True
 intents.presences = True
-intents.message_content = True
 
+bot = commands.Bot(command_prefix="-", intents=intents, help_command=None)
 
-class SudanshipBot(commands.Bot):
-    def __init__(self) -> None:
-        super().__init__(
-            command_prefix=commands.when_mentioned_or("-"),
-            intents=intents,
-            help_command=None,
+@bot.event
+async def on_ready():
+    logging.info(f"Logged in as {bot.user} (ID: {bot.user.id})")
+    await bot.change_presence(
+        activity=discord.Activity(
+            type=discord.ActivityType.watching,
+            name="سيرفر Sudanship ☕"
         )
+    )
 
-    async def setup_hook(self) -> None:
-        cogs_dir = Path(__file__).parent / "cogs"
-        cogs_dir.mkdir(exist_ok=True)
+async def load_cogs():
+    if os.path.exists("./cogs"):
+        for filename in os.listdir("./cogs"):
+            if filename.endswith(".py") and not filename.startswith("_"):
+                try:
+                    await bot.load_extension(f"cogs.{filename[:-3]}")
+                    logging.info(f"Loaded cog: {filename}")
+                except Exception as e:
+                    logging.error(f"Failed to load cog {filename}: {e}")
 
-        for file in sorted(cogs_dir.glob("*.py")):
-            if file.name.startswith("_"):
-                continue
-            ext_name = f"cogs.{file.stem}"
-            try:
-                await self.load_extension(ext_name)
-                logging.info("Loaded cog: %s", ext_name)
-            except Exception as exc:
-                logging.error("Failed to load cog %s: %s", ext_name, exc)
-
-    async def on_ready(self) -> None:
-        assert self.user is not None
-        logging.info("Logged in as %s (ID: %s)", self.user, self.user.id)
-
-
-bot = SudanshipBot()
-
-
-async def main() -> None:
-    token = os.getenv("DISCORD_TOKEN")
+async def main():
+    token = os.getenv("BOT_TOKEN")
     if not token:
-        raise RuntimeError("DISCORD_TOKEN environment variable is missing.")
-    async with bot:
-        await bot.start(token)
+        logging.error("BOT_TOKEN is missing in environment variables!")
+        return
 
+    async with bot:
+        await load_cogs()
+        await bot.start(token)
 
 if __name__ == "__main__":
     asyncio.run(main())
