@@ -4,7 +4,7 @@ from typing import Optional
 import discord
 from discord.ext import commands
 
-BOT_TOKEN = "MTU3NzE2ODAxNDg3MTEwNTU2Ng.GDjz0O.QegUiibxOiyRpdhaR0OqLLE3V6Dm-3J7w9AdfE"
+BOT_TOKEN = "MTU3NzE2ODAxNDg3MTEwNTU2Ng.GQRIXa.WQih_06GLLOosqssT9cT9VhhlMQfO871ssWTqU"
 
 
 class BroadcastConfirmationView(discord.ui.View):
