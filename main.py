@@ -18,6 +18,7 @@ load_dotenv()
 TOKEN_ENV_VAR = "TOKEN"
 ALLOWED_ROLE_NAME = "high staff"
 JAIL_CHANNEL_NAME = "jail-chat"
+JAIL_ROLE_NAME = "jail"
 
 
 def has_high_staff_role(member: discord.abc.User) -> bool:
@@ -41,60 +42,74 @@ def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
-async def generate_sudanship_rank_card(
+async def generate_reference_style_card(
     member: discord.Member,
-    chat_level: int,
-    chat_xp: int,
-    chat_next_xp: int,
-    chat_pct: int,
-    voice_level: int,
-    voice_xp: int,
-    voice_next_xp: int,
+    invites_count: int,
+    inpublic_mins: int,
+    deafen_mins: int,
+    undeafen_mins: int,
+    voice_lvl: int,
+    voice_ex: int,
     voice_pct: int,
-    voice_hours_label: str,
+    chat_lvl: int,
+    chat_ex: int,
+    chat_pct: int,
 ) -> discord.File:
-    width, height = 1080, 500
-    img = Image.new("RGB", (width, height), (10, 12, 16))
+    width, height = 1160, 470
+    img = Image.new("RGB", (width, height), (12, 13, 16))
     draw = ImageDraw.Draw(img)
 
-    # Sudan-themed green & red waves over black background
-    for band in range(20):
-        base_y = 25 + band * 24
-        green_pts = []
-        red_pts = []
+    # Subtle dark atmospheric waves & geometric accents in black/charcoal/white
+    for i in range(14):
+        y_base = 35 + i * 32
+        wave_pts = []
         for x in range(0, width + 25, 25):
-            yg = base_y + int(15 * math.sin((x + band * 32) * 0.013))
-            yr = base_y + 9 + int(13 * math.cos((x + band * 24) * 0.016))
-            green_pts.append((x, yg))
-            red_pts.append((x, yr))
-        draw.line(green_pts, fill=(22, 155, 70), width=2)
-        draw.line(red_pts, fill=(185, 28, 28), width=2)
+            y_val = y_base + int(12 * math.sin((x + i * 40) * 0.011))
+            wave_pts.append((x, y_val))
+        draw.line(wave_pts, fill=(24, 26, 32), width=2)
 
-    # Angled modern card container
-    outer_poly = [(55, 42), (1035, 28), (1015, 462), (35, 476)]
-    inner_poly = [(70, 56), (1018, 43), (1000, 447), (52, 460)]
-    draw.polygon(outer_poly, fill=(24, 28, 36), outline=(34, 197, 94))
-    draw.polygon(inner_poly, fill=(14, 17, 23), outline=(239, 68, 68))
-
-    # Right side vertical stat badges inspired by modern profile cards
-    badges = [
-        ("LEVEL", f"{max(chat_level, voice_level)}"),
-        ("VOICE", voice_hours_label),
-        ("CHAT XP", f"{chat_xp}"),
-        ("VOICE XP", f"{voice_xp}"),
+    # Outer notched card frame matching the reference layout
+    notch_poly = [
+        (16, 14),
+        (985, 14),
+        (1018, 52),
+        (1092, 52),
+        (1144, 104),
+        (1144, 456),
+        (16, 456),
     ]
-    bx0, by0 = 765, 82
-    for idx, (b_label, b_val) in enumerate(badges):
-        y_top = by0 + idx * 88
-        draw.rounded_rectangle([bx0, y_top, bx0 + 205, y_top + 72], radius=10, fill=(22, 26, 34), outline=(34, 197, 94) if idx % 2 == 0 else (239, 68, 68), width=2)
-        draw.text((bx0 + 14, y_top + 8), b_label, fill=(180, 190, 205), font=load_font(15, bold=True))
-        draw.text((bx0 + 14, y_top + 32), b_val[:16], fill=(255, 255, 255), font=load_font(22, bold=True))
+    draw.polygon(notch_poly, fill=(18, 20, 25), outline=(235, 238, 245))
+    draw.line([(16, 14), (985, 14), (1018, 52), (1092, 52), (1144, 104)], fill=(255, 255, 255), width=3)
 
-    # Circular avatar
-    av_size = 154
-    av_x, av_y = 95, 88
-    draw.ellipse([av_x - 6, av_y - 6, av_x + av_size + 6, av_y + av_size + 6], outline=(34, 197, 94), width=4)
-    draw.ellipse([av_x - 11, av_y - 11, av_x + av_size + 11, av_y + av_size + 11], outline=(239, 68, 68), width=2)
+    # Left column: 4 stacked stat boxes (invites, inpublic, deafen, undeafen)
+    left_stats = [
+        ("invites", str(invites_count)),
+        ("inpublic", str(inpublic_mins)),
+        ("deafen", str(deafen_mins)),
+        ("undeafen", str(undeafen_mins)),
+    ]
+    box_x0, box_x1 = 56, 252
+    start_y = 26
+    box_h = 74
+    gap_y = 32
+
+    label_font = load_font(20, bold=False)
+    val_font = load_font(26, bold=True)
+
+    for idx, (st_label, st_val) in enumerate(left_stats):
+        y_top = start_y + idx * (box_h + gap_y)
+        draw.text(((box_x0 + box_x1) // 2 - 36, y_top), st_label, fill=(255, 255, 255), font=label_font)
+        rect_top = y_top + 26
+        draw.rectangle([box_x0, rect_top, box_x1, rect_top + 48], fill=(24, 27, 34), outline=(215, 220, 230), width=2)
+        text_w = len(st_val) * 14
+        draw.text(((box_x0 + box_x1) // 2 - text_w // 2, rect_top + 10), st_val, fill=(255, 255, 255), font=val_font)
+
+    # Center column: Circular avatar + pill username below
+    av_size = 220
+    av_cx, av_cy = 435, 198
+    av_x0, av_y0 = av_cx - av_size // 2, av_cy - av_size // 2
+
+    draw.ellipse([av_x0 - 5, av_y0 - 5, av_x0 + av_size + 5, av_y0 + av_size + 5], outline=(255, 255, 255), width=3)
 
     avatar_img: Optional[Image.Image] = None
     try:
@@ -106,39 +121,52 @@ async def generate_sudanship_rank_card(
     if avatar_img is not None:
         mask = Image.new("L", (av_size, av_size), 0)
         ImageDraw.Draw(mask).ellipse([0, 0, av_size, av_size], fill=255)
-        img.paste(avatar_img, (av_x, av_y), mask)
+        img.paste(avatar_img, (av_x0, av_y0), mask)
     else:
-        draw.ellipse([av_x, av_y, av_x + av_size, av_y + av_size], fill=(32, 38, 48))
+        draw.ellipse([av_x0, av_y0, av_x0 + av_size, av_y0 + av_size], fill=(32, 36, 44))
 
-    # Member name pill
-    name_text = member.display_name[:22]
-    draw.rounded_rectangle([85, 260, 345, 304], radius=12, fill=(24, 28, 36), outline=(255, 255, 255), width=2)
-    draw.text((100, 268), name_text, fill=(255, 255, 255), font=load_font(21, bold=True))
+    display_name = member.display_name[:20]
+    pill_w = max(180, len(display_name) * 16 + 44)
+    pill_x0 = av_cx - pill_w // 2
+    pill_y0 = av_y0 + av_size + 18
+    draw.rounded_rectangle([pill_x0, pill_y0, pill_x0 + pill_w, pill_y0 + 48], radius=24, fill=(8, 9, 12), outline=(220, 225, 235), width=2)
+    draw.text((pill_x0 + 22, pill_y0 + 10), display_name, fill=(255, 255, 255), font=load_font(24, bold=True))
 
-    # Voice level bar (red/green theme)
-    vx0, vy0, vx1, vy1 = 385, 118, 725, 152
-    draw.text((385, 82), f"VOICE LVL {voice_level}", fill=(255, 255, 255), font=load_font(26, bold=True))
-    draw.text((625, 90), f"xp: {voice_xp}/{voice_next_xp}", fill=(239, 68, 68), font=load_font(18, bold=True))
-    draw.rounded_rectangle([vx0, vy0, vx1, vy1], radius=16, fill=(26, 30, 38), outline=(255, 255, 255), width=2)
-    v_fill = max(14, int(((vx1 - vx0 - 6) * max(0, min(100, voice_pct))) / 100))
-    draw.rounded_rectangle([vx0 + 3, vy0 + 3, vx0 + 3 + v_fill, vy1 - 3], radius=13, fill=(239, 68, 68))
+    # Right column: Voice bar & Chat bar with icons, lvl, ex, and progress fill
+    lvl_font = load_font(30, bold=False)
+    ex_font = load_font(24, bold=False)
 
-    # Chat level bar
-    cx0, cy0, cx1, cy1 = 385, 245, 725, 279
-    draw.text((385, 209), f"CHAT LVL {chat_level}", fill=(255, 255, 255), font=load_font(26, bold=True))
-    draw.text((625, 217), f"xp: {chat_xp}/{chat_next_xp}", fill=(34, 197, 94), font=load_font(18, bold=True))
-    draw.rounded_rectangle([cx0, cy0, cx1, cy1], radius=16, fill=(26, 30, 38), outline=(255, 255, 255), width=2)
-    c_fill = max(14, int(((cx1 - cx0 - 6) * max(0, min(100, chat_pct))) / 100))
-    draw.rounded_rectangle([cx0 + 3, cy0 + 3, cx0 + 3 + c_fill, cy1 - 3], radius=13, fill=(34, 197, 94))
+    # Voice section
+    mic_x, mic_y = 635, 138
+    draw.rounded_rectangle([mic_x, mic_y, mic_x + 26, mic_y + 42], radius=13, fill=(8, 9, 12), outline=(255, 255, 255), width=2)
+    draw.arc([mic_x - 8, mic_y + 10, mic_x + 34, mic_y + 52], start=0, end=180, fill=(255, 255, 255), width=2)
+    draw.line([(mic_x + 13, mic_y + 52), (mic_x + 13, mic_y + 64)], fill=(255, 255, 255), width=2)
+    draw.line([(mic_x + 2, mic_y + 64), (mic_x + 24, mic_y + 64)], fill=(255, 255, 255), width=2)
 
-    # Footer smart server status line
-    draw.text((95, 365), "SUDANSHIP SMART RANK & SERVER RADAR", fill=(34, 197, 94), font=load_font(20, bold=True))
-    draw.text((95, 398), f"@{member.name[:24]}  |  ID: {member.id}", fill=(175, 185, 200), font=load_font(17, bold=False))
+    v_bar_x0, v_bar_y0, v_bar_x1, v_bar_y1 = 705, 152, 1085, 206
+    draw.text((v_bar_x0, v_bar_y0 - 44), f"{voice_lvl} lvl", fill=(255, 255, 255), font=lvl_font)
+    draw.text((v_bar_x1 - 115, v_bar_y0 - 38), f"ex: {voice_ex}", fill=(235, 238, 245), font=ex_font)
+    draw.rounded_rectangle([v_bar_x0, v_bar_y0, v_bar_x1, v_bar_y1], radius=27, fill=(26, 29, 36), outline=(140, 146, 158), width=2)
+    v_fill_w = max(54, int(((v_bar_x1 - v_bar_x0 - 8) * max(5, min(100, voice_pct))) / 100))
+    draw.rounded_rectangle([v_bar_x0 + 4, v_bar_y0 + 4, v_bar_x0 + 4 + v_fill_w, v_bar_y1 - 4], radius=23, fill=(105, 111, 124))
+
+    # Chat section
+    ch_x, ch_y = 635, 282
+    draw.rounded_rectangle([ch_x, ch_y, ch_x + 52, ch_y + 42], radius=10, fill=(8, 9, 12), outline=(255, 255, 255), width=2)
+    draw.line([(ch_x + 11, ch_y + 15), (ch_x + 41, ch_y + 15)], fill=(255, 255, 255), width=2)
+    draw.line([(ch_x + 11, ch_y + 26), (ch_x + 31, ch_y + 26)], fill=(255, 255, 255), width=2)
+
+    c_bar_x0, c_bar_y0, c_bar_x1, c_bar_y1 = 705, 296, 1085, 350
+    draw.text((c_bar_x0, c_bar_y0 - 44), f"{chat_lvl} lvl", fill=(255, 255, 255), font=lvl_font)
+    draw.text((c_bar_x1 - 105, c_bar_y0 - 38), f"ex: {chat_ex}", fill=(235, 238, 245), font=ex_font)
+    draw.rounded_rectangle([c_bar_x0, c_bar_y0, c_bar_x1, c_bar_y1], radius=27, fill=(26, 29, 36), outline=(140, 146, 158), width=2)
+    c_fill_w = max(54, int(((c_bar_x1 - c_bar_x0 - 8) * max(5, min(100, chat_pct))) / 100))
+    draw.rounded_rectangle([c_bar_x0 + 4, c_bar_y0 + 4, c_bar_x0 + 4 + c_fill_w, c_bar_y1 - 4], radius=23, fill=(105, 111, 124))
 
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     buf.seek(0)
-    return discord.File(buf, filename=f"rank_{member.id}.png")
+    return discord.File(buf, filename=f"info_{member.id}.png")
 
 
 async def build_banner_file_if_present(guild: discord.Guild) -> Optional[discord.File]:
@@ -495,6 +523,7 @@ intents = discord.Intents.default()
 intents.members = True
 intents.message_content = True
 intents.voice_states = True
+intents.invites = True
 
 bot = commands.Bot(
     command_prefix="-",
@@ -508,10 +537,17 @@ recent_channel_activity: Dict[int, Deque[Tuple[int, str, datetime.datetime, str]
 
 chat_msg_counts: Dict[Tuple[int, int], int] = defaultdict(int)
 voice_seconds_total: Dict[Tuple[int, int], int] = defaultdict(int)
-voice_join_times: Dict[Tuple[int, int], datetime.datetime] = {}
+voice_deafen_seconds: Dict[Tuple[int, int], int] = defaultdict(int)
+voice_undeafen_seconds: Dict[Tuple[int, int], int] = defaultdict(int)
+voice_join_times: Dict[Tuple[int, int], Tuple[datetime.datetime, bool]] = {}
+invite_use_counts: Dict[Tuple[int, int], int] = defaultdict(int)
+
 last_seen_times: Dict[Tuple[int, int], datetime.datetime] = {}
 last_message_records: Dict[Tuple[int, int], Tuple[str, datetime.datetime, int]] = {}
 radar_alerted_members: set[Tuple[int, int]] = set()
+
+# Saved roles before jailing: (guild_id, user_id) -> list of role_ids
+jailed_saved_roles: Dict[Tuple[int, int], List[int]] = {}
 
 court_case_counter = 0
 court_records: Dict[int, dict] = {}
@@ -575,43 +611,50 @@ def get_active_chat_candidates(
     return result
 
 
-def compute_level_and_xp(guild_id: int, member_id: int) -> Tuple[int, int, int, int, int, int, int, int, str]:
+def compute_smart_member_stats(
+    guild_id: int,
+    member_id: int,
+) -> Tuple[int, int, int, int, int, int, int, int, int, int, int]:
     msgs = chat_msg_counts.get((guild_id, member_id), 0)
     v_secs = voice_seconds_total.get((guild_id, member_id), 0)
+    d_secs = voice_deafen_seconds.get((guild_id, member_id), 0)
+    ud_secs = voice_undeafen_seconds.get((guild_id, member_id), 0)
 
     active_key = (guild_id, member_id)
     if active_key in voice_join_times:
-        v_secs += max(0, int((discord.utils.utcnow() - voice_join_times[active_key]).total_seconds()))
+        joined_at, was_deaf = voice_join_times[active_key]
+        elapsed = max(0, int((discord.utils.utcnow() - joined_at).total_seconds()))
+        v_secs += elapsed
+        if was_deaf:
+            d_secs += elapsed
+        else:
+            ud_secs += elapsed
 
-    chat_xp_total = msgs * 25
-    chat_level = max(1, (chat_xp_total // 250) + 1)
-    chat_xp_in_lvl = chat_xp_total % 250
-    chat_next_xp = 250
-    chat_pct = max(4, min(100, int((chat_xp_in_lvl / chat_next_xp) * 100)))
+    invites_cnt = invite_use_counts.get((guild_id, member_id), 0)
+    inpublic_mins = v_secs // 60
+    deafen_mins = d_secs // 60
+    undeafen_mins = ud_secs // 60
 
-    # 1 hour of voice = 60 XP; level up every 300 XP (5 hours per level)
-    voice_xp_total = (v_secs // 60)
-    voice_level = max(1, (voice_xp_total // 300) + 1)
-    voice_xp_in_lvl = voice_xp_total % 300
-    voice_next_xp = 300
-    voice_pct = max(4, min(100, int((voice_xp_in_lvl / voice_next_xp) * 100)))
+    voice_ex = max(0, v_secs // 60)
+    voice_lvl = max(1, (voice_ex // 300) + 1)
+    voice_pct = max(8, min(100, int(((voice_ex % 300) / 300) * 100)))
 
-    hours_float = v_secs / 3600.0
-    if hours_float >= 1.0:
-        voice_hours_label = f"{int(hours_float)}h"
-    else:
-        voice_hours_label = f"{v_secs // 60}m"
+    chat_ex = msgs * 25
+    chat_lvl = max(1, (chat_ex // 250) + 1)
+    chat_pct = max(8, min(100, int(((chat_ex % 250) / 250) * 100)))
 
     return (
-        chat_level,
-        chat_xp_in_lvl,
-        chat_next_xp,
-        chat_pct,
-        voice_level,
-        voice_xp_in_lvl,
-        voice_next_xp,
+        invites_cnt,
+        inpublic_mins,
+        deafen_mins,
+        undeafen_mins,
+        voice_lvl,
+        voice_ex,
         voice_pct,
-        voice_hours_label,
+        chat_lvl,
+        chat_ex,
+        chat_pct,
+        msgs,
     )
 
 
@@ -735,23 +778,23 @@ async def on_voice_state_update(
     uid = member.id
     key = (gid, uid)
     now = discord.utils.utcnow()
+    is_now_deaf = bool(after.self_deaf or after.deaf)
 
-    if before.channel is None and after.channel is not None:
-        voice_join_times[key] = now
+    if key in voice_join_times:
+        joined_at, was_deaf = voice_join_times[key]
+        elapsed = max(0, int((now - joined_at).total_seconds()))
+        voice_seconds_total[key] += elapsed
+        if was_deaf:
+            voice_deafen_seconds[key] += elapsed
+        else:
+            voice_undeafen_seconds[key] += elapsed
+
+    if after.channel is not None:
+        voice_join_times[key] = (now, is_now_deaf)
         last_seen_times[key] = now
         radar_alerted_members.discard(key)
-    elif before.channel is not None and after.channel is None:
-        joined_at = voice_join_times.pop(key, None)
-        if joined_at is not None:
-            elapsed = max(0, int((now - joined_at).total_seconds()))
-            voice_seconds_total[key] += elapsed
-        last_seen_times[key] = now
-    elif before.channel is not None and after.channel is not None:
-        joined_at = voice_join_times.get(key)
-        if joined_at is not None:
-            elapsed = max(0, int((now - joined_at).total_seconds()))
-            voice_seconds_total[key] += elapsed
-            voice_join_times[key] = now
+    else:
+        voice_join_times.pop(key, None)
         last_seen_times[key] = now
 
 
@@ -914,35 +957,38 @@ async def court_command(
 @commands.guild_only()
 @is_high_staff_check()
 async def member_info_command(ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
-    """عرض بطاقة المستوى والنشاط للعضو مرتبطة باللفل ونشاط الشات والفويس."""
+    """عرض بطاقة تفاعل العضو والليفل ونشاط الشات والفويس بالتصميم المطلوب."""
     target = member if isinstance(member, discord.Member) else ctx.author
     if not isinstance(target, discord.Member):
         await ctx.send("يرجى منشن عضو صحيح، مثال: -info @العضو")
         return
 
     (
-        chat_level,
-        chat_xp,
-        chat_next_xp,
-        chat_pct,
-        voice_level,
-        voice_xp,
-        voice_next_xp,
+        invites_cnt,
+        inpublic_mins,
+        deafen_mins,
+        undeafen_mins,
+        voice_lvl,
+        voice_ex,
         voice_pct,
-        voice_hours_label,
-    ) = compute_level_and_xp(ctx.guild.id, target.id)
+        chat_lvl,
+        chat_ex,
+        chat_pct,
+        _,
+    ) = compute_smart_member_stats(ctx.guild.id, target.id)
 
-    card_file = await generate_sudanship_rank_card(
+    card_file = await generate_reference_style_card(
         member=target,
-        chat_level=chat_level,
-        chat_xp=chat_xp,
-        chat_next_xp=chat_next_xp,
-        chat_pct=chat_pct,
-        voice_level=voice_level,
-        voice_xp=voice_xp,
-        voice_next_xp=voice_next_xp,
+        invites_count=invites_cnt,
+        inpublic_mins=inpublic_mins,
+        deafen_mins=deafen_mins,
+        undeafen_mins=undeafen_mins,
+        voice_lvl=voice_lvl,
+        voice_ex=voice_ex,
         voice_pct=voice_pct,
-        voice_hours_label=voice_hours_label,
+        chat_lvl=chat_lvl,
+        chat_ex=chat_ex,
+        chat_pct=chat_pct,
     )
 
     await ctx.send(
@@ -978,23 +1024,112 @@ async def clear_command(ctx: commands.Context, amount: int) -> None:
         pass
 
 
+async def get_or_prepare_jail_role(guild: discord.Guild, jail_channel: discord.TextChannel) -> Optional[discord.Role]:
+    jail_role = discord.utils.get(guild.roles, name=JAIL_ROLE_NAME)
+    if jail_role is None:
+        try:
+            jail_role = await guild.create_role(
+                name=JAIL_ROLE_NAME,
+                reason="رول السجن لظهور قناة jail-chat فقط",
+            )
+        except discord.Forbidden:
+            return None
+
+    # Allow jail_role to view and send in jail_channel, deny view in all other channels
+    for ch in guild.channels:
+        try:
+            if ch.id == jail_channel.id:
+                await ch.set_permissions(
+                    jail_role,
+                    view_channel=True,
+                    send_messages=True,
+                    read_message_history=True,
+                    connect=False,
+                )
+            else:
+                await ch.set_permissions(
+                    jail_role,
+                    view_channel=False,
+                    connect=False,
+                )
+        except discord.Forbidden:
+            continue
+
+    return jail_role
+
+
 @bot.command(name="سجن")
 @commands.guild_only()
 @is_high_staff_check()
 async def jail_command(ctx: commands.Context, member: discord.Member, *, reason: str = "مخالفة قوانين السيرفر") -> None:
-    """نقل العضو إلى قناة jail-chat."""
-    jail_channel = discord.utils.get(ctx.guild.text_channels, name=JAIL_CHANNEL_NAME)
+    """سحب رولات العضو وحفظها وإعطاؤه رول السجن ليظهر له شات jail-chat فقط."""
+    guild = ctx.guild
+    jail_channel = discord.utils.get(guild.text_channels, name=JAIL_CHANNEL_NAME)
     if jail_channel is None:
         await ctx.send(f"لم يتم العثور على قناة باسم {JAIL_CHANNEL_NAME} في السيرفر.")
         return
 
+    jail_role = await get_or_prepare_jail_role(guild, jail_channel)
+    if jail_role is None:
+        await ctx.send("ليس لدى البوت صلاحية Manage Roles لإنشاء أو إدارة رول السجن.")
+        return
+
+    removable_roles = [
+        r for r in member.roles
+        if not r.is_default() and r.id != jail_role.id and r < guild.me.top_role
+    ]
+
+    key = (guild.id, member.id)
+    jailed_saved_roles[key] = [r.id for r in removable_roles]
+
+    try:
+        if removable_roles:
+            await member.remove_roles(*removable_roles, reason=f"سجن بواسطة {ctx.author}: {reason}")
+        await member.add_roles(jail_role, reason=f"سجن بواسطة {ctx.author}: {reason}")
+    except discord.Forbidden:
+        await ctx.send("تعذر سحب أو إضافة الرولات. تأكد أن رول البوت أعلى من رولات العضو ولديه Manage Roles.")
+        return
+
     try:
         await jail_channel.send(
-            content=f"{member.mention} تم نقلك إلى {jail_channel.mention} بواسطة {ctx.author.mention}.\nالسبب: {reason}"
+            content=f"{member.mention} تم سجنك بواسطة {ctx.author.mention}.\nالسبب: {reason}"
         )
-        await ctx.send(f"تم نقل {member.mention} إلى {jail_channel.mention}.")
     except discord.Forbidden:
-        await ctx.send("ليس لدى البوت صلاحية إرسال رسائل في قناة jail-chat.")
+        pass
+
+    await ctx.send(
+        f"تم سجن {member.mention}، وسحب رولاته وحفظها ({len(removable_roles)} رول)، ليظهر له شات {jail_channel.mention} فقط."
+    )
+
+
+@bot.command(name="فك السجن")
+@commands.guild_only()
+@is_high_staff_check()
+async def unjail_command(ctx: commands.Context, member: discord.Member) -> None:
+    """إزالة رول السجن وإرجاع رولات العضو المحفوظة ليظهر له الشات والفويسات وكل السيرفر."""
+    guild = ctx.guild
+    key = (guild.id, member.id)
+    jail_role = discord.utils.get(guild.roles, name=JAIL_ROLE_NAME)
+
+    saved_ids = jailed_saved_roles.pop(key, [])
+    restored_roles = [
+        guild.get_role(rid) for rid in saved_ids
+        if guild.get_role(rid) is not None and guild.get_role(rid) < guild.me.top_role
+    ]
+    valid_restored_roles = [r for r in restored_roles if isinstance(r, discord.Role)]
+
+    try:
+        if jail_role is not None and jail_role in member.roles:
+            await member.remove_roles(jail_role, reason=f"فك السجن بواسطة {ctx.author}")
+        if valid_restored_roles:
+            await member.add_roles(*valid_restored_roles, reason=f"إرجاع الرولات بعد فك السجن بواسطة {ctx.author}")
+    except discord.Forbidden:
+        await ctx.send("تعذر إرجاع الرولات. تأكد من صلاحية Manage Roles وترتيب رول البوت.")
+        return
+
+    await ctx.send(
+        f"تم فك السجن عن {member.mention} وإرجاع رولاته ({len(valid_restored_roles)} رول) لظهور الشات والفويسات وكل السيرفر."
+    )
 
 
 @bot.command(name="ميوت")
