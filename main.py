@@ -78,7 +78,6 @@ class BroadcastConfirmationView(discord.ui.View):
 
         announcement_embed = self.build_announcement_embed(guild, interaction.user)
 
-        # إرسال نسخة خاصة لصاحب الأمر أولاً
         author_dm_status = "تم الإرسال بنجاح"
         try:
             await interaction.user.send(
@@ -90,7 +89,6 @@ class BroadcastConfirmationView(discord.ui.View):
         except discord.HTTPException as exc:
             author_dm_status = f"تعذر الإرسال ({exc})"
 
-        # جلب الأعضاء والتأكد من عدم كونهم بوتات وتخطي صاحب الأمر
         if not guild.chunked:
             try:
                 await guild.chunk(cache=True)
@@ -113,7 +111,6 @@ class BroadcastConfirmationView(discord.ui.View):
             except (discord.Forbidden, discord.HTTPException):
                 failed_count += 1
 
-            # انتظار 1.2 ثانية بين كل رسالة (عدا بعد آخر عضو)
             if index < len(targets) - 1:
                 await asyncio.sleep(1.2)
 
