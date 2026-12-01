@@ -1,9 +1,10 @@
 import asyncio
-import os
 from typing import Optional
 
 import discord
 from discord.ext import commands
+
+BOT_TOKEN = "MTU3NzE2ODAxNDg3MTEwNTU2Ng.GDjz0O.QegUiibxOiyRpdhaR0OqLLE3V6Dm-3J7w9AdfE"
 
 
 class BroadcastConfirmationView(discord.ui.View):
@@ -284,12 +285,7 @@ async def announce_command(ctx: commands.Context, *, message: str) -> None:
 
 
 def main() -> None:
-    raw_token = os.getenv("TOKEN")
-    token = raw_token.strip().strip('"').strip("'") if raw_token else ""
-    if not token:
-        raise RuntimeError(
-            "متغير البيئة TOKEN فارغ أو غير موجود في Railway."
-        )
+    token = BOT_TOKEN.strip().strip('"').strip("'")
     bot.run(token)
 
 
