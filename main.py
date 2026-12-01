@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import glob
 import io
 import math
 import os
@@ -17,12 +18,42 @@ TOKEN_ENV_VAR = "TOKEN"
 ALLOWED_ROLE_NAME = "high staff"
 JAIL_CHANNEL_NAME = "jail-chat"
 JAIL_ROLE_NAME = "jail"
+CARD_TEMPLATE_CANDIDATES = [
+    "card_bg.png",
+    "card_bg.png.jpeg",
+    "card_bg.png.jpg",
+    "card_bg.jpg",
+    "card_bg.jpeg",
+]
+
+
+def resolve_card_template_path() -> str | None:
+    for candidate in CARD_TEMPLATE_CANDIDATES:
+        if os.path.exists(candidate) and os.path.isfile(candidate):
+            return candidate
+    matches = sorted(glob.glob("card_bg*"))
+    for match in matches:
+        if os.path.isfile(match):
+            return match
+    return None
 
 
 def has_high_staff_role(member: discord.abc.User) -> bool:
     if not isinstance(member, discord.Member):
         return False
     return any(role.name.strip().lower() == ALLOWED_ROLE_NAME for role in member.roles)
+
+
+def resolve_target_member(ctx: commands.Context, arg_member=None) -> discord.Member:
+    if ctx.message and ctx.message.mentions:
+        for m in ctx.message.mentions:
+            if isinstance(m, discord.Member):
+                return m
+    if isinstance(arg_member, discord.Member):
+        return arg_member
+    if isinstance(ctx.author, discord.Member):
+        return ctx.author
+    raise commands.MemberNotFound(str(arg_member or ""))
 
 
 def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
@@ -40,6 +71,69 @@ def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
+def build_embedded_card_background(width: int = 1160, height: int = 470) -> Image.Image:
+    img = Image.new("RGB", (width, height), (15, 16, 19))
+    draw = ImageDraw.Draw(img)
+
+    for layer in range(9):
+        y_base = 55 + layer * 44
+        pts = []
+        for x in range(0, width + 32, 32):
+            wave = (
+                int(26 * math.sin((x + layer * 65) * 0.0085))
+                + int(14 * math.cos((x - layer * 40) * 0.017))
+            )
+            pts.append((x, y_base + wave))
+        shade = 24 + (layer % 4) * 5
+        draw.line(pts, fill=(shade, shade + 1, shade + 3), width=3)
+
+    draw.ellipse([190, 22, 265, 97], fill=(32, 34, 39))
+    draw.polygon([(945, 72), (1022, 72), (983, 142)], fill=(48, 51, 57))
+    draw.polygon([(0, 395), (260, 250), (540, 365), (840, 230), (1160, 340), (1160, 470), (0, 470)], fill=(22, 24, 28))
+
+    frame_poly = [
+        (12, 12),
+        (988, 12),
+        (1022, 54),
+        (1092, 54),
+        (1148, 110),
+        (1148, 458),
+        (12, 458),
+    ]
+    draw.polygon(frame_poly, fill=(28, 30, 35), outline=(228, 232, 240))
+    draw.line([(12, 12), (988, 12), (1022, 54), (1092, 54), (1148, 110)], fill=(245, 247, 252), width=3)
+
+    labels = ["invites", "inpublic", "deafen", "undeafen"]
+    lbl_font = load_font(20, bold=False)
+    for idx, lbl in enumerate(labels):
+        y_lbl = 22 + idx * 106
+        bbox = draw.textbbox((0, 0), lbl, font=lbl_font)
+        lw = bbox[2] - bbox[0]
+        draw.text((154 - lw // 2, y_lbl), lbl, fill=(242, 245, 250), font=lbl_font)
+
+        y_box = y_lbl + 28
+        draw.rectangle([52, y_box, 256, y_box + 54], fill=(10, 11, 14), outline=(58, 62, 70), width=2)
+
+    draw.ellipse([323, 84, 547, 308], fill=(20, 22, 26), outline=(235, 238, 245), width=3)
+
+    mic_x, mic_y = 636, 134
+    draw.rounded_rectangle([mic_x, mic_y, mic_x + 28, mic_y + 44], radius=14, fill=(42, 45, 52), outline=(215, 220, 230), width=2)
+    draw.arc([mic_x - 8, mic_y + 10, mic_x + 36, mic_y + 54], start=0, end=180, fill=(215, 220, 230), width=2)
+    draw.line([(mic_x + 14, mic_y + 54), (mic_x + 14, mic_y + 66)], fill=(215, 220, 230), width=2)
+    draw.line([(mic_x + 3, mic_y + 66), (mic_x + 25, mic_y + 66)], fill=(215, 220, 230), width=2)
+
+    draw.rounded_rectangle([702, 150, 1086, 206], radius=28, fill=(14, 15, 19), outline=(72, 76, 86), width=2)
+
+    ch_x, ch_y = 634, 282
+    draw.rounded_rectangle([ch_x, ch_y, ch_x + 52, ch_y + 42], radius=10, fill=(65, 69, 78), outline=(145, 150, 162), width=2)
+    draw.line([(ch_x + 11, ch_y + 15), (ch_x + 41, ch_y + 15)], fill=(235, 238, 245), width=2)
+    draw.line([(ch_x + 11, ch_y + 26), (ch_x + 31, ch_y + 26)], fill=(235, 238, 245), width=2)
+
+    draw.rounded_rectangle([702, 296, 1086, 352], radius=28, fill=(14, 15, 19), outline=(72, 76, 86), width=2)
+
+    return img
+
+
 async def generate_reference_style_card(
     member: discord.Member,
     invites_count: int,
@@ -53,57 +147,53 @@ async def generate_reference_style_card(
     chat_ex: int,
     chat_pct: int,
 ) -> discord.File:
-    width, height = 1160, 470
-    img = Image.new("RGB", (width, height), (12, 13, 16))
+    template_path = resolve_card_template_path()
+    if template_path is not None:
+        try:
+            img = Image.open(template_path).convert("RGB")
+        except Exception:
+            img = build_embedded_card_background(1160, 470)
+    else:
+        img = build_embedded_card_background(1160, 470)
+
+    width, height = img.size
     draw = ImageDraw.Draw(img)
 
-    for i in range(14):
-        y_base = 35 + i * 32
-        wave_pts = []
-        for x in range(0, width + 25, 25):
-            y_val = y_base + int(12 * math.sin((x + i * 40) * 0.011))
-            wave_pts.append((x, y_val))
-        draw.line(wave_pts, fill=(24, 26, 32), width=2)
+    sx = width / 1160.0
+    sy = height / 470.0
 
-    notch_poly = [
-        (16, 14),
-        (985, 14),
-        (1018, 52),
-        (1092, 52),
-        (1144, 104),
-        (1144, 456),
-        (16, 456),
+    def px(x: float) -> int:
+        return int(round(x * sx))
+
+    def py(y: float) -> int:
+        return int(round(y * sy))
+
+    val_font = load_font(max(16, py(25)), bold=True)
+    name_font = load_font(max(16, py(23)), bold=True)
+    lvl_font = load_font(max(18, py(28)), bold=True)
+    ex_font = load_font(max(14, py(22)), bold=False)
+
+    left_vals = [
+        str(invites_count),
+        str(inpublic_mins),
+        str(deafen_mins),
+        str(undeafen_mins),
     ]
-    draw.polygon(notch_poly, fill=(18, 20, 25), outline=(235, 238, 245))
-    draw.line([(16, 14), (985, 14), (1018, 52), (1092, 52), (1144, 104)], fill=(255, 255, 255), width=3)
+    start_y = 50
+    box_h = 54
+    gap_y = 106
+    box_center_x = px(154)
 
-    left_stats = [
-        ("invites", str(invites_count)),
-        ("inpublic", str(inpublic_mins)),
-        ("deafen", str(deafen_mins)),
-        ("undeafen", str(undeafen_mins)),
-    ]
-    box_x0, box_x1 = 56, 252
-    start_y = 26
-    box_h = 74
-    gap_y = 32
+    for idx, val_str in enumerate(left_vals):
+        y_box = py(start_y + idx * gap_y)
+        bbox = draw.textbbox((0, 0), val_str, font=val_font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        draw.text((box_center_x - tw // 2, y_box + py(box_h // 2) - th // 2), val_str, fill=(255, 255, 255), font=val_font)
 
-    label_font = load_font(20, bold=False)
-    val_font = load_font(26, bold=True)
-
-    for idx, (st_label, st_val) in enumerate(left_stats):
-        y_top = start_y + idx * (box_h + gap_y)
-        draw.text(((box_x0 + box_x1) // 2 - 36, y_top), st_label, fill=(255, 255, 255), font=label_font)
-        rect_top = y_top + 26
-        draw.rectangle([box_x0, rect_top, box_x1, rect_top + 48], fill=(24, 27, 34), outline=(215, 220, 230), width=2)
-        text_w = len(st_val) * 14
-        draw.text(((box_x0 + box_x1) // 2 - text_w // 2, rect_top + 10), st_val, fill=(255, 255, 255), font=val_font)
-
-    av_size = 220
-    av_cx, av_cy = 435, 198
+    av_size = max(80, min(px(214), py(214)))
+    av_cx, av_cy = px(435), py(196)
     av_x0, av_y0 = av_cx - av_size // 2, av_cy - av_size // 2
-
-    draw.ellipse([av_x0 - 5, av_y0 - 5, av_x0 + av_size + 5, av_y0 + av_size + 5], outline=(255, 255, 255), width=3)
 
     avatar_img = None
     try:
@@ -116,43 +206,49 @@ async def generate_reference_style_card(
         mask = Image.new("L", (av_size, av_size), 0)
         ImageDraw.Draw(mask).ellipse([0, 0, av_size, av_size], fill=255)
         img.paste(avatar_img, (av_x0, av_y0), mask)
-    else:
-        draw.ellipse([av_x0, av_y0, av_x0 + av_size, av_y0 + av_size], fill=(32, 36, 44))
 
     display_name = member.display_name[:20]
-    pill_w = max(180, len(display_name) * 16 + 44)
+    nbbox = draw.textbbox((0, 0), display_name, font=name_font)
+    nw = nbbox[2] - nbbox[0]
+    nh = nbbox[3] - nbbox[1]
+    pill_w = max(px(170), nw + px(44))
+    pill_h = max(px(40), nh + px(18))
     pill_x0 = av_cx - pill_w // 2
-    pill_y0 = av_y0 + av_size + 18
-    draw.rounded_rectangle([pill_x0, pill_y0, pill_x0 + pill_w, pill_y0 + 48], radius=24, fill=(8, 9, 12), outline=(220, 225, 235), width=2)
-    draw.text((pill_x0 + 22, pill_y0 + 10), display_name, fill=(255, 255, 255), font=load_font(24, bold=True))
+    pill_y0 = av_y0 + av_size + py(14)
+    draw.rounded_rectangle(
+        [pill_x0, pill_y0, pill_x0 + pill_w, pill_y0 + pill_h],
+        radius=pill_h // 2,
+        fill=(10, 11, 14),
+        outline=(235, 238, 245),
+        width=2,
+    )
+    draw.text((pill_x0 + (pill_w - nw) // 2, pill_y0 + (pill_h - nh) // 2 - 1), display_name, fill=(255, 255, 255), font=name_font)
 
-    lvl_font = load_font(30, bold=False)
-    ex_font = load_font(24, bold=False)
+    v_x0, v_y0, v_x1, v_y1 = px(704), py(152), px(1084), py(204)
+    v_lvl_txt = f"{voice_lvl} lvl"
+    v_ex_txt = f"ex: {voice_ex}"
+    draw.text((v_x0, v_y0 - py(42)), v_lvl_txt, fill=(255, 255, 255), font=lvl_font)
+    vex_bbox = draw.textbbox((0, 0), v_ex_txt, font=ex_font)
+    draw.text((v_x1 - (vex_bbox[2] - vex_bbox[0]), v_y0 - py(36)), v_ex_txt, fill=(240, 242, 248), font=ex_font)
+    v_fill_w = max(px(52), int(((v_x1 - v_x0 - 8) * max(5, min(100, voice_pct))) / 100))
+    draw.rounded_rectangle(
+        [v_x0 + 4, v_y0 + 4, v_x0 + 4 + v_fill_w, v_y1 - 4],
+        radius=max(10, (v_y1 - v_y0 - 8) // 2),
+        fill=(118, 124, 136),
+    )
 
-    mic_x, mic_y = 635, 138
-    draw.rounded_rectangle([mic_x, mic_y, mic_x + 26, mic_y + 42], radius=13, fill=(8, 9, 12), outline=(255, 255, 255), width=2)
-    draw.arc([mic_x - 8, mic_y + 10, mic_x + 34, mic_y + 52], start=0, end=180, fill=(255, 255, 255), width=2)
-    draw.line([(mic_x + 13, mic_y + 52), (mic_x + 13, mic_y + 64)], fill=(255, 255, 255), width=2)
-    draw.line([(mic_x + 2, mic_y + 64), (mic_x + 24, mic_y + 64)], fill=(255, 255, 255), width=2)
-
-    v_bar_x0, v_bar_y0, v_bar_x1, v_bar_y1 = 705, 152, 1085, 206
-    draw.text((v_bar_x0, v_bar_y0 - 44), f"{voice_lvl} lvl", fill=(255, 255, 255), font=lvl_font)
-    draw.text((v_bar_x1 - 115, v_bar_y0 - 38), f"ex: {voice_ex}", fill=(235, 238, 245), font=ex_font)
-    draw.rounded_rectangle([v_bar_x0, v_bar_y0, v_bar_x1, v_bar_y1], radius=27, fill=(26, 29, 36), outline=(140, 146, 158), width=2)
-    v_fill_w = max(54, int(((v_bar_x1 - v_bar_x0 - 8) * max(5, min(100, voice_pct))) / 100))
-    draw.rounded_rectangle([v_bar_x0 + 4, v_bar_y0 + 4, v_bar_x0 + 4 + v_fill_w, v_bar_y1 - 4], radius=23, fill=(105, 111, 124))
-
-    ch_x, ch_y = 635, 282
-    draw.rounded_rectangle([ch_x, ch_y, ch_x + 52, ch_y + 42], radius=10, fill=(8, 9, 12), outline=(255, 255, 255), width=2)
-    draw.line([(ch_x + 11, ch_y + 15), (ch_x + 41, ch_y + 15)], fill=(255, 255, 255), width=2)
-    draw.line([(ch_x + 11, ch_y + 26), (ch_x + 31, ch_y + 26)], fill=(255, 255, 255), width=2)
-
-    c_bar_x0, c_bar_y0, c_bar_x1, c_bar_y1 = 705, 296, 1085, 350
-    draw.text((c_bar_x0, c_bar_y0 - 44), f"{chat_lvl} lvl", fill=(255, 255, 255), font=lvl_font)
-    draw.text((c_bar_x1 - 105, c_bar_y0 - 38), f"ex: {chat_ex}", fill=(235, 238, 245), font=ex_font)
-    draw.rounded_rectangle([c_bar_x0, c_bar_y0, c_bar_x1, c_bar_y1], radius=27, fill=(26, 29, 36), outline=(140, 146, 158), width=2)
-    c_fill_w = max(54, int(((c_bar_x1 - c_bar_x0 - 8) * max(5, min(100, chat_pct))) / 100))
-    draw.rounded_rectangle([c_bar_x0 + 4, c_bar_y0 + 4, c_bar_x0 + 4 + c_fill_w, c_bar_y1 - 4], radius=23, fill=(105, 111, 124))
+    c_x0, c_y0, c_x1, c_y1 = px(704), py(298), px(1084), py(350)
+    c_lvl_txt = f"{chat_lvl} lvl"
+    c_ex_txt = f"ex: {chat_ex}"
+    draw.text((c_x0, c_y0 - py(42)), c_lvl_txt, fill=(255, 255, 255), font=lvl_font)
+    cex_bbox = draw.textbbox((0, 0), c_ex_txt, font=ex_font)
+    draw.text((c_x1 - (cex_bbox[2] - cex_bbox[0]), c_y0 - py(36)), c_ex_txt, fill=(240, 242, 248), font=ex_font)
+    c_fill_w = max(px(52), int(((c_x1 - c_x0 - 8) * max(5, min(100, chat_pct))) / 100))
+    draw.rounded_rectangle(
+        [c_x0 + 4, c_y0 + 4, c_x0 + 4 + c_fill_w, c_y1 - 4],
+        radius=max(10, (c_y1 - c_y0 - 8) // 2),
+        fill=(118, 124, 136),
+    )
 
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -741,12 +837,13 @@ async def court_command(
     if not isinstance(ctx.channel, discord.TextChannel):
         await ctx.send("يجب فتح جلسة المحكمة داخل قناة نصية.")
         return
-    if defendant is None or not isinstance(defendant, discord.Member) or defendant.bot:
+    actual_defendant = resolve_target_member(ctx, defendant) if defendant is not None else None
+    if actual_defendant is None or actual_defendant.bot:
         await ctx.send("يرجى تحديد المتهم بمنشن صحيح.")
         return
 
     actual_accuser = accuser if (isinstance(accuser, discord.Member) and not accuser.bot) else ctx.author
-    excluded_ids = {defendant.id, actual_accuser.id, bot.user.id if bot.user else 0}
+    excluded_ids = {actual_defendant.id, actual_accuser.id, bot.user.id if bot.user else 0}
     panel = get_active_chat_candidates(ctx.channel, exclude_ids=excluded_ids, needed=3)
     if len(panel) < 3:
         await ctx.send("لا يوجد عدد كافٍ من الأعضاء المتفاعلين في الشات.")
@@ -763,7 +860,7 @@ async def court_command(
         color=discord.Color.dark_red(),
         timestamp=discord.utils.utcnow(),
     )
-    court_embed.add_field(name="المتهم", value=defendant.mention, inline=True)
+    court_embed.add_field(name="المتهم", value=actual_defendant.mention, inline=True)
     court_embed.add_field(name="المدعي", value=actual_accuser.mention, inline=True)
     court_embed.add_field(name="الحاكم", value=judge_member.mention, inline=True)
     court_embed.add_field(name="القاضي", value=second_judge_member.mention, inline=True)
@@ -775,7 +872,7 @@ async def court_command(
         guild_id=ctx.guild.id,
         channel_id=ctx.channel.id,
         admin_id=ctx.author.id,
-        defendant=defendant,
+        defendant=actual_defendant,
         accuser=actual_accuser,
         judge=judge_member,
         lawyer=lawyer_member,
@@ -783,7 +880,7 @@ async def court_command(
         case_archive=court_records,
     )
     view.message = await ctx.send(
-        content=f"الحاكم: {judge_member.mention} | القاضي: {second_judge_member.mention} | المحامي: {lawyer_member.mention} | المتهم: {defendant.mention}",
+        content=f"الحاكم: {judge_member.mention} | القاضي: {second_judge_member.mention} | المحامي: {lawyer_member.mention} | المتهم: {actual_defendant.mention}",
         embed=court_embed,
         view=view,
     )
@@ -793,7 +890,7 @@ async def court_command(
 @commands.guild_only()
 @is_high_staff_check()
 async def member_info_command(ctx: commands.Context, member=None) -> None:
-    target = member if isinstance(member, discord.Member) else ctx.author
+    target = resolve_target_member(ctx, member)
     stats = compute_smart_member_stats(ctx.guild.id, target.id)
     card_file = await generate_reference_style_card(
         member=target,
@@ -862,7 +959,8 @@ async def get_jail_role_fast(guild: discord.Guild, jail_channel: discord.TextCha
 @bot.command(name="سجن")
 @commands.guild_only()
 @is_high_staff_check()
-async def jail_command(ctx: commands.Context, member: discord.Member, *, reason: str = "مخالفة قوانين السيرفر") -> None:
+async def jail_command(ctx: commands.Context, member=None, *, reason: str = "مخالفة قوانين السيرفر") -> None:
+    target = resolve_target_member(ctx, member)
     guild = ctx.guild
     jail_channel = discord.utils.get(guild.text_channels, name=JAIL_CHANNEL_NAME)
     if jail_channel is None:
@@ -875,28 +973,25 @@ async def jail_command(ctx: commands.Context, member: discord.Member, *, reason:
         return
 
     removable_roles = [
-        r for r in member.roles
+        r for r in target.roles
         if not r.is_default() and r.id != jail_role.id and r < guild.me.top_role
     ]
-    key = (guild.id, member.id)
-    if key not in jailed_saved_roles and removable_roles:
+    key = (guild.id, target.id)
+    if removable_roles:
         jailed_saved_roles[key] = [r.id for r in removable_roles]
 
     try:
-        tasks_to_run = []
         if removable_roles:
-            tasks_to_run.append(member.remove_roles(*removable_roles, reason=f"سجن بواسطة {ctx.author}: {reason}"))
-        if jail_role not in member.roles:
-            tasks_to_run.append(member.add_roles(jail_role, reason=f"سجن بواسطة {ctx.author}: {reason}"))
-        if tasks_to_run:
-            await asyncio.gather(*tasks_to_run)
+            await target.remove_roles(*removable_roles, reason=f"سجن بواسطة {ctx.author}: {reason}")
+        if jail_role not in target.roles:
+            await target.add_roles(jail_role, reason=f"سجن بواسطة {ctx.author}: {reason}")
     except discord.Forbidden:
         await ctx.send("تعذر سحب أو إضافة الرولات. تأكد أن رول البوت أعلى من رولات العضو ولديه Manage Roles.")
         return
 
-    await ctx.send(f"تم سجن {member.mention} وسحب رولاته ({len(removable_roles)} رول) ليظهر له شات {jail_channel.mention} فقط.")
+    await ctx.send(f"تم سجن {target.mention} وسحب رولاته ({len(removable_roles)} رول) ليظهر له شات {jail_channel.mention} فقط.")
     try:
-        await jail_channel.send(content=f"{member.mention} تم سجنك بواسطة {ctx.author.mention}.\nالسبب: {reason}")
+        await jail_channel.send(content=f"{target.mention} تم سجنك بواسطة {ctx.author.mention}.\nالسبب: {reason}")
     except discord.Forbidden:
         pass
 
@@ -904,42 +999,53 @@ async def jail_command(ctx: commands.Context, member: discord.Member, *, reason:
 @bot.command(name="فك السجن")
 @commands.guild_only()
 @is_high_staff_check()
-async def unjail_command(ctx: commands.Context, member: discord.Member) -> None:
+async def unjail_command(ctx: commands.Context, member=None) -> None:
+    target = resolve_target_member(ctx, member)
     guild = ctx.guild
-    key = (guild.id, member.id)
+    key = (guild.id, target.id)
     jail_role = discord.utils.get(guild.roles, name=JAIL_ROLE_NAME)
 
-    saved_ids = jailed_saved_roles.pop(key, [])
-    valid_restored_roles = [
-        role for rid in saved_ids
-        if (role := guild.get_role(rid)) is not None and role < guild.me.top_role
-    ]
+    saved_ids = jailed_saved_roles.get(key, [])
+    restored_count = 0
+    skipped_higher_roles = 0
 
     try:
-        tasks_to_run = []
-        if jail_role is not None and jail_role in member.roles:
-            tasks_to_run.append(member.remove_roles(jail_role, reason=f"فك السجن بواسطة {ctx.author}"))
-        if valid_restored_roles:
-            tasks_to_run.append(member.add_roles(*valid_restored_roles, reason=f"إرجاع الرولات بعد فك السجن بواسطة {ctx.author}"))
-        if tasks_to_run:
-            await asyncio.gather(*tasks_to_run)
+        if jail_role is not None and jail_role in target.roles:
+            await target.remove_roles(jail_role, reason=f"فك السجن بواسطة {ctx.author}")
+
+        for rid in saved_ids:
+            role = guild.get_role(rid)
+            if role is None or role.id == (jail_role.id if jail_role else -1):
+                continue
+            if role >= guild.me.top_role:
+                skipped_higher_roles += 1
+                continue
+            if role not in target.roles:
+                await target.add_roles(role, reason=f"إرجاع الرولات بعد فك السجن بواسطة {ctx.author}")
+                restored_count += 1
+
+        jailed_saved_roles.pop(key, None)
     except discord.Forbidden:
         await ctx.send("تعذر إرجاع الرولات أو إزالة رول السجن. تأكد من صلاحية Manage Roles وترتيب رول البوت.")
         return
 
-    await ctx.send(f"تم فك السجن عن {member.mention} وإزالة رول السجن وإرجاع رولاته ({len(valid_restored_roles)} رول).")
+    msg = f"تم فك السجن عن {target.mention} وإزالة رول السجن وإرجاع رولاته ({restored_count} رول)."
+    if skipped_higher_roles > 0:
+        msg += f" (تنبيه: تعذر إرجاع {skipped_higher_roles} رول لأن ترتيبها أعلى من رول البوت)."
+    await ctx.send(msg)
 
 
 @bot.command(name="ميوت")
 @commands.guild_only()
 @is_high_staff_check()
-async def voice_mute_command(ctx: commands.Context, member: discord.Member, *, reason: str = "كتم صوتي إداري") -> None:
-    if member.voice is None or member.voice.channel is None:
-        await ctx.send(f"{member.mention} غير متصل بقناة صوتية حالياً.")
+async def voice_mute_command(ctx: commands.Context, member=None, *, reason: str = "كتم صوتي إداري") -> None:
+    target = resolve_target_member(ctx, member)
+    if target.voice is None or target.voice.channel is None:
+        await ctx.send(f"{target.mention} غير متصل بقناة صوتية حالياً.")
         return
     try:
-        await member.edit(mute=True, reason=reason)
-        await ctx.send(f"تم عمل ميوت صوتي لـ {member.mention} في الفويس. السبب: {reason}")
+        await target.edit(mute=True, reason=reason)
+        await ctx.send(f"تم عمل ميوت صوتي لـ {target.mention} في الفويس. السبب: {reason}")
     except discord.Forbidden:
         await ctx.send("ليس لدى البوت صلاحية Mute Members لكتم العضو في الفويس.")
 
