@@ -20,30 +20,30 @@ class ConfirmBroadcastView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author.id:
             await interaction.response.send_message(
-                "الأزرار دي خاصة بالشخص اللي شغل الأمر بس.",
+                "Buttons are only for the command author.",
                 ephemeral=True,
             )
             return False
         return True
 
-    @discord.ui.button(label="تأكيد الإرسال", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.success)
     async def confirm_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.confirmed = True
         for item in self.children:
             item.disabled = True
         await interaction.response.edit_message(
-            content="تم التأكيد ✅ جاري إرسال نسخة تجريبية ليك أولاً ثم البدء بالإرسال التدريجي...",
+            content="Confirmed. Sending preview to you first...",
             view=self,
         )
         self.stop()
 
-    @discord.ui.button(label="إلغاء", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger)
     async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.confirmed = False
         for item in self.children:
             item.disabled = True
         await interaction.response.edit_message(
-            content="تم إلغاء الإعلان ❌.",
+            content="Broadcast cancelled.",
             view=self,
         )
         self.stop()
@@ -55,13 +55,13 @@ def _get_target_members(guild: discord.Guild) -> list[discord.Member]:
 
 def _build_broadcast_embed(guild: discord.Guild, author: discord.Member, message_text: str) -> discord.Embed:
     embed = discord.Embed(
-        title=f"📢 إعلان من {guild.name}",
+        title=f"Announcement - {guild.name}",
         description=message_text,
         color=discord.Color.from_rgb(200, 205, 215),
     )
     if guild.icon:
         embed.set_thumbnail(url=guild.icon.url)
-    embed.set_footer(text=f"بواسطة {author.display_name} • سيرفر Sudanship")
+    embed.set_footer(text=f"By {author.display_name} | Sudanship")
     return embed
 
 
@@ -100,7 +100,7 @@ bot = SudanshipBot()
 
 @bot.command(name="فحص")
 async def ping_cmd(ctx: commands.Context):
-    await ctx.reply(f"شغال تمام يا بطل ✅ | البنق: `{round(bot.latency * 1000)}ms`", mention_author=False)
+    await ctx.reply(f"Bot is online | Ping: `{round(bot.latency * 1000)}ms`", mention_author=False)
 
 
 @bot.command(name="اعلان")
@@ -108,7 +108,7 @@ async def ping_cmd(ctx: commands.Context):
 async def broadcast_cmd(ctx: commands.Context, *, message_text: str = None):
     if not message_text or not message_text.strip():
         await ctx.reply(
-            "اكتب نص الإعلان بعد الأمر، مثال:\n`-اعلان أهلاً بكم في سهرة الليلة داخل السيرفر`",
+            "Usage: `-اعلان <message>`",
             mention_author=False,
         )
         return
@@ -122,10 +122,7 @@ async def broadcast_cmd(ctx: commands.Context, *, message_text: str = None):
     )
 
     await ctx.reply(
-        content=(
-            f"**معاينة الإعلان** (الأعضاء المستهدفون في الخاص: `{len(targets)}`):\n"
-            "اضغط **تأكيد الإرسال** للبدء أو **إلغاء** للتراجع."
-        ),
+        content=f"Preview (Targets: `{len(targets)}`):",
         embed=preview_embed,
         view=view,
         mention_author=False,
@@ -140,12 +137,45 @@ async def broadcast_cmd(ctx: commands.Context, *, message_text: str = None):
     failed_count = 0
 
     try:
-        await ctx.author.send(content="🔹 **نسخة المعاينة الخاصة بيك قبل إرسالها للبقية:**", embed=embed)
+        await ctx.author.send(content="Preview copy before sending:", embed=embed)
     except discord.Forbidden:
-        await ctx.send("⚠️ ما قدرت أرسل ليك نسخة في الخاص، لكن بكمل إرسال للبقية.")
-
-    for member in targets:
+        await ctx.send("Could not DM you, continuing with members.")
+        for member in targets:
         if member.id == ctx.author.id:
             continue
         try:
             await member.send(embed=embed)
+            sent_count += 1
+        except (discord.Forbidden, discord.HTTPException):
+            failed_count += 1
+        await asyncio.sleep(1.2)
+
+    report_embed = discord.Embed(
+        title="Broadcast Report",
+        color=discord.Color.green(),
+    )
+    report_embed.add_field(name="Sent", value=str(sent_count), inline=True)
+    report_embed.add_field(name="Failed", value=str(failed_count), inline=True)
+    report_embed.add_field(name="Total", value=str(len(targets)), inline=True)
+
+    await ctx.send(content=f"{ctx.author.mention} Broadcast finished:", embed=report_embed)
+
+
+@broadcast_cmd.error
+async def broadcast_err(ctx: commands.Context, error):
+    if isinstance(error, commands.MissingPermissions):
+        await ctx.reply("Admin permission required.", mention_author=False)
+
+
+async def main():
+    token = os.getenv("BOT_TOKEN") or os.getenv("DISCORD_TOKEN")
+    if not token:
+        logger.error("BOT_TOKEN or DISCORD_TOKEN not found in environment variables.")
+        return
+
+    async with bot:
+        await bot.start(token)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
