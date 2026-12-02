@@ -19,6 +19,8 @@ ALLOWED_ROLE_NAME = "high staff"
 JAIL_CHANNEL_NAME = "jail-chat"
 JAIL_ROLE_NAME = "jail"
 JAILED_ROLES_FILE = "jailed_roles.json"
+WARNINGS_CHANNEL_NAME = "تحذيرات"
+WARNINGS_DATA_FILE = "warnings_data.json"
 
 
 def load_jailed_roles() -> dict:
@@ -40,6 +42,36 @@ def save_jailed_roles(data: dict) -> None:
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as exc:
         print(f"Failed to save jailed roles: {exc}")
+
+
+def load_warnings_data() -> dict:
+    if not os.path.exists(WARNINGS_DATA_FILE):
+        return {}
+    try:
+        with open(WARNINGS_DATA_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            cleaned = {}
+            for k, v in raw.items():
+                if isinstance(v, dict):
+                    cleaned[str(k)] = {
+                        "count": max(0, int(v.get("count", 0))),
+                        "reasons": [str(r) for r in v.get("reasons", []) if isinstance(r, str)],
+                    }
+                elif isinstance(v, int):
+                    cleaned[str(k)] = {"count": max(0, v), "reasons": []}
+            return cleaned
+    except Exception as exc:
+        print(f"Failed to load warnings data: {exc}")
+    return {}
+
+
+def save_warnings_data(data: dict) -> None:
+    try:
+        with open(WARNINGS_DATA_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        print(f"Failed to save warnings data: {exc}")
 
 
 def has_high_staff_role(member: discord.abc.User) -> bool:
@@ -546,6 +578,7 @@ last_message_records = {}
 radar_alerted_members = set()
 jailed_saved_roles = load_jailed_roles()
 jail_prepared_guilds = set()
+warnings_records = load_warnings_data()
 court_case_counter = 0
 court_records = {}
 
@@ -557,6 +590,30 @@ def is_high_staff_check():
             return False
         return True
     return commands.check(predicate)
+
+
+async def get_or_create_warnings_channel(guild: discord.Guild):
+    channel = discord.utils.get(guild.text_channels, name=WARNINGS_CHANNEL_NAME)
+    if channel is not None:
+        return channel
+    try:
+        return await guild.create_text_channel(
+            name=WARNINGS_CHANNEL_NAME,
+            reason="إنشاء قناة تحذيرات لتسجيل وإشعار التحذيرات",
+        )
+    except discord.Forbidden:
+        return None
+
+
+def get_member_warning_entry(guild_id: int, member_id: int) -> dict:
+    key = f"{guild_id}:{member_id}"
+    entry = warnings_records.get(key)
+    if not isinstance(entry, dict):
+        entry = {"count": 0, "reasons": []}
+        warnings_records[key] = entry
+    entry.setdefault("count", 0)
+    entry.setdefault("reasons", [])
+    return entry
 
 
 def get_active_chat_candidates(channel: discord.TextChannel, exclude_ids: set, needed: int = 3) -> list:
@@ -708,8 +765,9 @@ async def before_radar_task() -> None:
 
 @bot.event
 async def on_ready() -> None:
-    global jailed_saved_roles
+    global jailed_saved_roles, warnings_records
     jailed_saved_roles = load_jailed_roles()
+    warnings_records = load_warnings_data()
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
     if not disappearance_radar_task.is_running():
         disappearance_radar_task.start()
@@ -1044,6 +1102,136 @@ async def voice_mute_command(ctx: commands.Context, member=None, *, reason: str 
         await ctx.send(f"تم عمل ميوت صوتي لـ {target.mention} في الفويس. السبب: {reason}")
     except discord.Forbidden:
         await ctx.send("ليس لدى البوت صلاحية Mute Members لكتم العضو في الفويس.")
+
+
+@bot.command(name="تحذير", aliases=["warn"])
+@commands.guild_only()
+@is_high_staff_check()
+async def warn_member_command(ctx: commands.Context, member=None, *, reason: str = "مخالفة قوانين السيرفر") -> None:
+    target = resolve_target_member(ctx, member) if member is not None or (ctx.message and ctx.message.mentions) else None
+    if target is None:
+        await ctx.send("يرجى تحديد العضو بمنشن صحيح.")
+        return
+
+    warnings_channel = await get_or_create_warnings_channel(ctx.guild)
+    if warnings_channel is None:
+        await ctx.send(f"تعذر الوصول أو إنشاء قناة {WARNINGS_CHANNEL_NAME}.")
+        return
+
+    entry = get_member_warning_entry(ctx.guild.id, target.id)
+    entry["count"] = int(entry.get("count", 0)) + 1
+    cleaned_reason = reason.strip() or "مخالفة قوانين السيرفر"
+    entry["reasons"].append(cleaned_reason)
+    save_warnings_data(warnings_records)
+
+    current_count = entry["count"]
+    log_embed = discord.Embed(
+        title="سجل تحذير عضو",
+        description=f"تم تسجيل تحذير جديد للعضو {target.mention}.",
+        color=discord.Color.orange() if current_count < 3 else discord.Color.red(),
+        timestamp=discord.utils.utcnow(),
+    )
+    log_embed.add_field(name="العضو", value=target.mention, inline=True)
+    log_embed.add_field(name="الإداري", value=ctx.author.mention, inline=True)
+    log_embed.add_field(name="إجمالي التحذيرات", value=f"{current_count} تحذير", inline=True)
+    log_embed.add_field(name="السبب", value=cleaned_reason, inline=False)
+
+    try:
+        await warnings_channel.send(embed=log_embed)
+        if current_count >= 3:
+            await warnings_channel.send(
+                content=f"@everyone {target.mention} دا اخد ({current_count}) تحذيرات",
+                allowed_mentions=discord.AllowedMentions(everyone=True, users=True),
+            )
+    except discord.Forbidden:
+        await ctx.send(f"ليس لدى البوت صلاحية إرسال الرسائل في قناة {warnings_channel.mention}.")
+        return
+
+    await ctx.send(f"تم تسجيل تحذير للعضو {target.mention} في {warnings_channel.mention} (الإجمالي: {current_count}).")
+
+
+@bot.command(name="الغاء التحذير", aliases=["الغاء_التحذير", "الغاءتحذير", "إلغاء التحذير", "إلغاء_التحذير", "إلغاءتحذير"])
+@commands.guild_only()
+@is_high_staff_check()
+async def remove_one_warning_command(ctx: commands.Context, member=None) -> None:
+    target = resolve_target_member(ctx, member) if member is not None or (ctx.message and ctx.message.mentions) else None
+    if target is None:
+        await ctx.send("يرجى تحديد العضو بمنشن صحيح.")
+        return
+
+    warnings_channel = await get_or_create_warnings_channel(ctx.guild)
+    if warnings_channel is None:
+        await ctx.send(f"تعذر الوصول أو إنشاء قناة {WARNINGS_CHANNEL_NAME}.")
+        return
+
+    entry = get_member_warning_entry(ctx.guild.id, target.id)
+    current_count = int(entry.get("count", 0))
+    if current_count > 0:
+        entry["count"] = current_count - 1
+        if entry["reasons"]:
+            entry["reasons"].pop()
+    else:
+        entry["count"] = 0
+        entry["reasons"] = []
+    save_warnings_data(warnings_records)
+
+    new_count = entry["count"]
+    log_embed = discord.Embed(
+        title="تحديث سجل التحذيرات",
+        description=f"{new_count} تحذير {target.mention}",
+        color=discord.Color.green() if new_count == 0 else discord.Color.blue(),
+        timestamp=discord.utils.utcnow(),
+    )
+    log_embed.add_field(name="العضو", value=target.mention, inline=True)
+    log_embed.add_field(name="بواسطة", value=ctx.author.mention, inline=True)
+    log_embed.add_field(name="التحذيرات المتبقية", value=f"{new_count} تحذير", inline=True)
+
+    try:
+        await warnings_channel.send(embed=log_embed)
+    except discord.Forbidden:
+        await ctx.send(f"ليس لدى البوت صلاحية إرسال الرسائل في قناة {warnings_channel.mention}.")
+        return
+
+    await ctx.send(f"تم تحديث تحذيرات {target.mention} في {warnings_channel.mention} لتصبح ({new_count}).")
+
+
+@bot.command(name="الغاء التحذيرات", aliases=["الغاء_التحذيرات", "الغاءتحذيرات", "إلغاء التحذيرات", "إلغاء_التحذيرات", "إلغاءتحذيرات"])
+@commands.guild_only()
+@is_high_staff_check()
+async def clear_all_warnings_command(ctx: commands.Context, member=None) -> None:
+    target = resolve_target_member(ctx, member) if member is not None or (ctx.message and ctx.message.mentions) else None
+    if target is None:
+        await ctx.send("يرجى تحديد العضو بمنشن صحيح.")
+        return
+
+    warnings_channel = await get_or_create_warnings_channel(ctx.guild)
+    if warnings_channel is None:
+        await ctx.send(f"تعذر الوصول أو إنشاء قناة {WARNINGS_CHANNEL_NAME}.")
+        return
+
+    entry = get_member_warning_entry(ctx.guild.id, target.id)
+    previous_count = int(entry.get("count", 0))
+    entry["count"] = 0
+    entry["reasons"] = []
+    save_warnings_data(warnings_records)
+
+    log_embed = discord.Embed(
+        title="تصفير سجل التحذيرات",
+        description=f"0 تحذير {target.mention}",
+        color=discord.Color.green(),
+        timestamp=discord.utils.utcnow(),
+    )
+    log_embed.add_field(name="العضو", value=target.mention, inline=True)
+    log_embed.add_field(name="بواسطة", value=ctx.author.mention, inline=True)
+    log_embed.add_field(name="التحذيرات السابقة", value=f"{previous_count} تحذير", inline=True)
+
+    try:
+        await warnings_channel.send(embed=log_embed)
+    except discord.Forbidden:
+        await ctx.send(f"ليس لدى البوت صلاحية إرسال الرسائل في قناة {warnings_channel.mention}.")
+        return
+
+    await ctx.send(f"تم تصفير جميع تحذيرات {target.mention} في {warnings_channel.mention} (0 تحذير).")
 
 
 def main() -> None:
