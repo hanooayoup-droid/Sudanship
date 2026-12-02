@@ -1164,7 +1164,25 @@ async def warn_member_command(ctx: commands.Context, member=None, *, reason: str
         await ctx.send(f"ليس لدى البوت صلاحية إرسال الرسائل في قناة {warnings_channel.mention}.")
         return
 
-    await ctx.send(f"تم تسجيل تحذير للعضو {target.mention} في {warnings_channel.mention} (الإجمالي: {current_count}).")
+    await ctx.send("تم تسجيل تحذير")
+
+
+@bot.command(name="حذر", aliases=["تحذيرات", "warnings"])
+@commands.guild_only()
+@is_management_or_high_staff_check()
+async def check_member_warnings_command(ctx: commands.Context, member=None) -> None:
+    target = resolve_target_member(ctx, member) if member is not None or (ctx.message and ctx.message.mentions) else None
+    if target is None:
+        await ctx.send("يرجى تحديد العضو بمنشن صحيح.")
+        return
+
+    entry = get_member_warning_entry(ctx.guild.id, target.id)
+    current_count = int(entry.get("count", 0))
+
+    if current_count == 0:
+        await ctx.send(f"{target.mention} 0 تحذير")
+    else:
+        await ctx.send(f"{target.mention} {current_count} تحذير")
 
 
 @bot.command(name="الغاء التحذير", aliases=["الغاء_التحذير", "الغاءتحذير", "إلغاء التحذير", "إلغاء_التحذير", "إلغاءتحذير"])
