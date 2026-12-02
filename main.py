@@ -16,6 +16,7 @@ load_dotenv()
 
 TOKEN_ENV_VAR = "TOKEN"
 ALLOWED_ROLE_NAME = "high staff"
+MANAGEMENT_ROLE_NAME = "management"
 JAIL_CHANNEL_NAME = "jail-chat"
 JAIL_ROLE_NAME = "jail"
 JAILED_ROLES_FILE = "jailed_roles.json"
@@ -78,6 +79,13 @@ def has_high_staff_role(member: discord.abc.User) -> bool:
     if not isinstance(member, discord.Member):
         return False
     return any(role.name.strip().lower() == ALLOWED_ROLE_NAME for role in member.roles)
+
+
+def has_management_or_high_staff_role(member: discord.abc.User) -> bool:
+    if not isinstance(member, discord.Member):
+        return False
+    allowed_names = {ALLOWED_ROLE_NAME, MANAGEMENT_ROLE_NAME}
+    return any(role.name.strip().lower() in allowed_names for role in member.roles)
 
 
 def resolve_target_member(ctx: commands.Context, arg_member=None) -> discord.Member:
@@ -592,6 +600,15 @@ def is_high_staff_check():
     return commands.check(predicate)
 
 
+def is_management_or_high_staff_check():
+    async def predicate(ctx: commands.Context) -> bool:
+        if not has_management_or_high_staff_role(ctx.author):
+            await ctx.send("هذا الأمر مخصص لرول management أو high staff فقط.")
+            return False
+        return True
+    return commands.check(predicate)
+
+
 async def get_or_create_warnings_channel(guild: discord.Guild):
     channel = discord.utils.get(guild.text_channels, name=WARNINGS_CHANNEL_NAME)
     if channel is not None:
@@ -1001,7 +1018,7 @@ async def get_jail_role_fast(guild: discord.Guild, jail_channel: discord.TextCha
 
 @bot.command(name="سجن")
 @commands.guild_only()
-@is_high_staff_check()
+@is_management_or_high_staff_check()
 async def jail_command(ctx: commands.Context, member=None, *, reason: str = "مخالفة قوانين السيرفر") -> None:
     target = resolve_target_member(ctx, member)
     guild = ctx.guild
@@ -1042,7 +1059,7 @@ async def jail_command(ctx: commands.Context, member=None, *, reason: str = "م�
 
 @bot.command(name="فك السجن", aliases=["فك_السجن", "فكسجن"])
 @commands.guild_only()
-@is_high_staff_check()
+@is_management_or_high_staff_check()
 async def unjail_command(ctx: commands.Context, member=None) -> None:
     target = resolve_target_member(ctx, member)
     guild = ctx.guild
@@ -1106,7 +1123,7 @@ async def voice_mute_command(ctx: commands.Context, member=None, *, reason: str 
 
 @bot.command(name="تحذير", aliases=["warn"])
 @commands.guild_only()
-@is_high_staff_check()
+@is_management_or_high_staff_check()
 async def warn_member_command(ctx: commands.Context, member=None, *, reason: str = "مخالفة قوانين السيرفر") -> None:
     target = resolve_target_member(ctx, member) if member is not None or (ctx.message and ctx.message.mentions) else None
     if target is None:
@@ -1152,7 +1169,7 @@ async def warn_member_command(ctx: commands.Context, member=None, *, reason: str
 
 @bot.command(name="الغاء التحذير", aliases=["الغاء_التحذير", "الغاءتحذير", "إلغاء التحذير", "إلغاء_التحذير", "إلغاءتحذير"])
 @commands.guild_only()
-@is_high_staff_check()
+@is_management_or_high_staff_check()
 async def remove_one_warning_command(ctx: commands.Context, member=None) -> None:
     target = resolve_target_member(ctx, member) if member is not None or (ctx.message and ctx.message.mentions) else None
     if target is None:
@@ -1197,7 +1214,7 @@ async def remove_one_warning_command(ctx: commands.Context, member=None) -> None
 
 @bot.command(name="الغاء التحذيرات", aliases=["الغاء_التحذيرات", "الغاءتحذيرات", "إلغاء التحذيرات", "إلغاء_التحذيرات", "إلغاءتحذيرات"])
 @commands.guild_only()
-@is_high_staff_check()
+@is_management_or_high_staff_check()
 async def clear_all_warnings_command(ctx: commands.Context, member=None) -> None:
     target = resolve_target_member(ctx, member) if member is not None or (ctx.message and ctx.message.mentions) else None
     if target is None:
