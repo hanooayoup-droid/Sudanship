@@ -1269,6 +1269,1297 @@ async def clear_all_warnings_command(ctx: commands.Context, member=None) -> None
     await ctx.send(f"تم تصفير جميع تحذيرات {target.mention} في {warnings_channel.mention} (0 تحذير).")
 
 
+# ==============================================================================
+# الإضافات الجديدة (كلها مخصصة لـ high staff فقط، بالبادئة "-")
+# ==============================================================================
+
+WELCOME_CONFIG_FILE = "welcome_config.json"
+EXTRA_POINTS_FILE = "extra_points.json"
+RESTRICTED_CHAT_GUILDS = set()
+INVITE_CACHE = {}
+
+
+def load_welcome_config() -> dict:
+    default_cfg = {
+        "enabled": True,
+        "channel_id": None,
+        "image_url": "",
+        "message": "أهلاً بك {user} في {server}! رقمك: {count}",
+    }
+    if not os.path.exists(WELCOME_CONFIG_FILE):
+        return default_cfg
+    try:
+        with open(WELCOME_CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            merged = dict(default_cfg)
+            merged.update(data)
+            return merged
+    except Exception:
+        pass
+    return default_cfg
+
+
+def save_welcome_config(cfg: dict) -> None:
+    try:
+        with open(WELCOME_CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        print(f"Failed to save welcome config: {exc}")
+
+
+def load_extra_points() -> dict:
+    if not os.path.exists(EXTRA_POINTS_FILE):
+        return {}
+    try:
+        with open(EXTRA_POINTS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {str(k): int(v) for k, v in data.items()}
+    except Exception:
+        pass
+    return {}
+
+
+def save_extra_points(data: dict) -> None:
+    try:
+        with open(EXTRA_POINTS_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        print(f"Failed to save extra points: {exc}")
+
+
+welcome_settings = load_welcome_config()
+extra_points_store = load_extra_points()
+
+
+def get_total_user_points(guild_id: int, user_id: int) -> int:
+    stats = compute_smart_member_stats(guild_id, user_id)
+    base_pts = stats[10] * 10 + stats[5] * 2
+    bonus_pts = int(extra_points_store.get(f"{guild_id}:{user_id}", 0))
+    return max(0, base_pts + bonus_pts)
+
+
+def parse_duration_seconds(raw: str):
+    if not raw:
+        return None
+    token = raw.strip().lower()
+    units = {"s": 1, "ث": 1, "m": 60, "د": 60, "h": 3600, "س": 3600, "d": 86400, "ي": 86400}
+    if token.isdigit():
+        return int(token) * 60
+    if len(token) >= 2 and token[-1] in units and token[:-1].isdigit():
+        return int(token[:-1]) * units[token[-1]]
+    return None
+
+
+def parse_hex_color(raw: str):
+    if not raw:
+        return discord.Color.blurple()
+    cleaned = raw.strip().lstrip("#")
+    if len(cleaned) == 6:
+        try:
+            return discord.Color(int(cleaned, 16))
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_role_from_args(ctx: commands.Context, raw_text: str):
+    if ctx.message and ctx.message.role_mentions:
+        return ctx.message.role_mentions[0]
+    cleaned = (raw_text or "").strip().strip("<@&>").strip()
+    if cleaned.isdigit():
+        return ctx.guild.get_role(int(cleaned))
+    if cleaned:
+        return discord.utils.find(lambda r: r.name.lower() == cleaned.lower(), ctx.guild.roles)
+    return None
+
+
+def _extract_member_from_text(ctx: commands.Context, raw_text: str):
+    if ctx.message and ctx.message.mentions:
+        for m in ctx.message.mentions:
+            if isinstance(m, discord.Member):
+                return m
+    cleaned = (raw_text or "").strip().strip("<@!>").strip()
+    if cleaned.isdigit():
+        return ctx.guild.get_member(int(cleaned))
+    return None
+
+
+def _extract_text_channel_from_text(ctx: commands.Context, raw_text: str):
+    if ctx.message and ctx.message.channel_mentions:
+        return ctx.message.channel_mentions[0]
+    cleaned = (raw_text or "").strip().strip("<#>").strip()
+    if cleaned.isdigit():
+        ch = ctx.guild.get_channel(int(cleaned))
+        if isinstance(ch, discord.TextChannel):
+            return ch
+    return None
+
+
+def _extract_voice_channel_from_text(ctx: commands.Context, raw_text: str):
+    cleaned = (raw_text or "").strip().strip("<#>").strip()
+    if cleaned.isdigit():
+        ch = ctx.guild.get_channel(int(cleaned))
+        if isinstance(ch, discord.VoiceChannel):
+            return ch
+    if cleaned:
+        return discord.utils.find(lambda c: c.name.lower() == cleaned.lower(), ctx.guild.voice_channels)
+    return None
+
+
+def _format_welcome_text(template: str, member: discord.Member, guild: discord.Guild) -> str:
+    return (
+        template.replace("{user}", member.mention)
+        .replace("{username}", member.name)
+        .replace("{display_name}", member.display_name)
+        .replace("{server}", guild.name)
+        .replace("{count}", str(guild.member_count or len(guild.members)))
+        .replace("{id}", str(member.id))
+    )
+
+
+async def _send_welcome_for_member(guild: discord.Guild, member: discord.Member, test_channel=None) -> str:
+    if not welcome_settings.get("enabled", True) and test_channel is None:
+        return "disabled"
+    channel = test_channel
+    if channel is None:
+        ch_id = welcome_settings.get("channel_id")
+        if ch_id:
+            ch = guild.get_channel(int(ch_id))
+            if isinstance(ch, discord.TextChannel):
+                channel = ch
+        if channel is None:
+            channel = guild.system_channel
+    if channel is None:
+        return "no_channel"
+
+    text = _format_welcome_text(
+        str(welcome_settings.get("message") or "أهلاً بك {user} في {server}!"),
+        member,
+        guild,
+    )
+    img_url = str(welcome_settings.get("image_url") or "").strip()
+    embed = discord.Embed(description=text, color=discord.Color.teal(), timestamp=discord.utils.utcnow())
+    embed.set_author(name=member.display_name, icon_url=member.display_avatar.url)
+    if img_url.startswith(("http://", "https://")):
+        embed.set_image(url=img_url)
+    await channel.send(content=member.mention, embed=embed)
+    return "sent"
+
+
+async def _cache_guild_invites(guild: discord.Guild) -> None:
+    try:
+        invites = await guild.invites()
+        INVITE_CACHE[guild.id] = {inv.code: inv.uses for inv in invites}
+    except Exception:
+        pass
+
+
+async def _sync_extra_listeners_on_ready() -> None:
+    for g in bot.guilds:
+        await _cache_guild_invites(g)
+
+
+_prev_on_ready = on_ready
+
+
+@bot.event
+async def on_ready() -> None:
+    await _prev_on_ready()
+    await _sync_extra_listeners_on_ready()
+
+
+@bot.event
+async def on_member_join(member: discord.Member) -> None:
+    if member.bot:
+        return
+    guild = member.guild
+    old_uses = INVITE_CACHE.get(guild.id, {})
+    try:
+        new_invites = await guild.invites()
+        for inv in new_invites:
+            prev_u = old_uses.get(inv.code, inv.uses)
+            if inv.uses > prev_u and inv.inviter is not None:
+                invite_use_counts[(guild.id, inv.inviter.id)] += inv.uses - prev_u
+        INVITE_CACHE[guild.id] = {inv.code: inv.uses for inv in new_invites}
+    except Exception:
+        pass
+
+    try:
+        await _send_welcome_for_member(guild, member)
+    except Exception as exc:
+        print(f"Welcome send error: {exc}")
+
+
+_prev_on_message = on_message
+
+
+@bot.event
+async def on_message(message: discord.Message) -> None:
+    if message.author.bot:
+        return
+    if message.guild is not None and message.guild.id in RESTRICTED_CHAT_GUILDS:
+        if not has_high_staff_role(message.author):
+            has_blocked_mention = bool(message.mentions or message.role_mentions or "@everyone" in message.content or "@here" in message.content)
+            has_blocked_media = bool(message.attachments or "http://" in message.content or "https://" in message.content)
+            if has_blocked_mention or has_blocked_media:
+                try:
+                    await message.delete()
+                except discord.HTTPException:
+                    pass
+                return
+    await _prev_on_message(message)
+
+
+# --- الأوامر العامة ---
+
+@bot.command(name="help")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_help_command(ctx: commands.Context) -> None:
+    embed = discord.Embed(
+        title="قائمة أوامر البوت (high staff)",
+        description="البادئة الحالية: `-`",
+        color=discord.Color.blurple(),
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.add_field(
+        name="الأساسية",
+        value="-فحص، -اعلان، -محكمة، -info، -مسح، -سجن، -فك السجن، -ميوت، -تحذير، -حذر، -الغاء التحذير، -الغاء التحذيرات",
+        inline=False,
+    )
+    embed.add_field(
+        name="العامة",
+        value="-help، -ping، -id، -user، -avatar، -banner، -savatar، -server، -semoji، -circle، -change، -roll، -myinv، -top-invites، -msg، -level، -toplevel",
+        inline=False,
+    )
+    embed.add_field(
+        name="الرولات والترحيب والنقاط",
+        value="-role، -addrole، -srole، -roleall، -roleremove، -check، -here، -pic، -live، -nick، -colors، -mcolors، -color، -rolebc، -ctcolors، -toggle-wlc، -channel-wlc، -img-wlc، -message-wlc، -settings-wlc، -wlc-info، -t، -restart-wec، -نقاطي، -توب، -come",
+        inline=False,
+    )
+    embed.add_field(
+        name="الإدارة والإدارة العليا",
+        value="-mute، -unmute، -vmute، -vunmute، -timeout، -remove-warn، -lock، -unlock، -hide، -show، -slowmode، -disapplay، -applay، -say، -line، -move، -moveme، -voiceroom، -unban، -unban-all، -allbans، -ban، -kick، -unprison",
+        inline=False,
+    )
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="ping")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_ping_command(ctx: commands.Context) -> None:
+    await ctx.send(f"سرعة الاستجابة: {round(bot.latency * 1000)} ms")
+
+
+@bot.command(name="id")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_id_command(ctx: commands.Context, member=None) -> None:
+    target = resolve_target_member(ctx, member) if member is not None or (ctx.message and ctx.message.mentions) else ctx.author
+    await ctx.send(f"معرف {target.mention} (Discord ID): `{target.id}`")
+
+
+@bot.command(name="user")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_user_command(ctx: commands.Context, member=None) -> None:
+    target = resolve_target_member(ctx, member)
+    roles_txt = ", ".join(r.mention for r in target.roles if not r.is_default()) or "لا يوجد"
+    embed = discord.Embed(title=f"معلومات العضو: {target.display_name}", color=target.color if target.color.value else discord.Color.blurple())
+    embed.set_thumbnail(url=target.display_avatar.url)
+    embed.add_field(name="الاسم", value=str(target), inline=True)
+    embed.add_field(name="ID", value=str(target.id), inline=True)
+    embed.add_field(name="انضم للسيرفر", value=target.joined_at.strftime("%Y-%m-%d") if target.joined_at else "غير معروف", inline=True)
+    embed.add_field(name="إنشاء الحساب", value=target.created_at.strftime("%Y-%m-%d"), inline=True)
+    embed.add_field(name="الرولات", value=roles_txt[:1000], inline=False)
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="avatar")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_avatar_command(ctx: commands.Context, member=None) -> None:
+    target = resolve_target_member(ctx, member)
+    embed = discord.Embed(title=f"أفاتار {target.display_name}", color=discord.Color.blurple())
+    embed.set_image(url=target.display_avatar.url)
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="banner")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_banner_command(ctx: commands.Context, member=None) -> None:
+    target = resolve_target_member(ctx, member)
+    fetched = await bot.fetch_user(target.id)
+    if fetched.banner is None:
+        await ctx.send(f"العضو {target.mention} لا يملك بنراً شخصياً.")
+        return
+    embed = discord.Embed(title=f"بنر {target.display_name}", color=discord.Color.blurple())
+    embed.set_image(url=fetched.banner.url)
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="savatar")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_savatar_command(ctx: commands.Context, member=None) -> None:
+    target = resolve_target_member(ctx, member)
+    size = 256
+    try:
+        raw_bytes = await target.display_avatar.replace(size=size, format="png").read()
+        av = Image.open(io.BytesIO(raw_bytes)).convert("RGBA").resize((size, size))
+    except Exception:
+        av = Image.new("RGBA", (size, size), (40, 44, 52, 255))
+    canvas = Image.new("RGBA", (size + 40, size + 40), (16, 18, 22, 255))
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle([12, 12, size + 28, size + 28], radius=36, outline=(235, 240, 248, 255), width=4)
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, size, size], radius=28, fill=255)
+    canvas.paste(av, (20, 20), mask)
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG")
+    buf.seek(0)
+    await ctx.send(file=discord.File(buf, filename=f"savatar_{target.id}.png"))
+
+
+@bot.command(name="server")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_server_command(ctx: commands.Context) -> None:
+    g = ctx.guild
+    embed = discord.Embed(title=f"معلومات السيرفر: {g.name}", color=discord.Color.green())
+    if g.icon:
+        embed.set_thumbnail(url=g.icon.url)
+    embed.add_field(name="Server ID", value=str(g.id), inline=True)
+    embed.add_field(name="الأونر", value=g.owner.mention if g.owner else "غير معروف", inline=True)
+    embed.add_field(name="الأعضاء", value=str(g.member_count or len(g.members)), inline=True)
+    embed.add_field(name="الرولات", value=str(len(g.roles)), inline=True)
+    embed.add_field(name="القنوات", value=str(len(g.channels)), inline=True)
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="semoji")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_semoji_command(ctx: commands.Context, emoji_query: str) -> None:
+    q = emoji_query.strip()
+    emoji_obj = None
+    if q.isdigit():
+        emoji_obj = discord.utils.get(ctx.guild.emojis, id=int(q))
+    else:
+        for em in ctx.guild.emojis:
+            if em.name.lower() == q.lower() or str(em) == q or str(em.id) in q:
+                emoji_obj = em
+                break
+    if emoji_obj is None:
+        await ctx.send("لم يتم العثور على الإيموجي المخصص في السيرفر.")
+        return
+    await ctx.send(emoji_obj.url)
+
+
+async def _fetch_image_for_filter(ctx: commands.Context, arg: str = None):
+    if ctx.message and ctx.message.attachments:
+        att = ctx.message.attachments[0]
+        if att.content_type and "image" in att.content_type:
+            return await att.read()
+    if arg:
+        cleaned = arg.strip().strip("<@!>").strip()
+        if cleaned.isdigit():
+            m = ctx.guild.get_member(int(cleaned))
+            if m:
+                return await m.display_avatar.replace(size=256, format="png").read()
+        if cleaned.startswith(("http://", "https://")):
+            import urllib.request
+            return await asyncio.to_thread(lambda: urllib.request.urlopen(cleaned, timeout=10).read())
+    target = resolve_target_member(ctx, None)
+    return await target.display_avatar.replace(size=256, format="png").read()
+
+
+@bot.command(name="circle")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_circle_command(ctx: commands.Context, target_or_url: str = None) -> None:
+    try:
+        raw = await _fetch_image_for_filter(ctx, target_or_url)
+        im = Image.open(io.BytesIO(raw)).convert("RGBA").resize((256, 256))
+        out = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+        mask = Image.new("L", (256, 256), 0)
+        ImageDraw.Draw(mask).ellipse([0, 0, 256, 256], fill=255)
+        out.paste(im, (0, 0), mask)
+        buf = io.BytesIO()
+        out.save(buf, format="PNG")
+        buf.seek(0)
+        await ctx.send(file=discord.File(buf, filename="circle.png"))
+    except Exception as exc:
+        await ctx.send(f"تعذر تحويل الصورة: {exc}")
+
+
+@bot.command(name="change")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_change_command(ctx: commands.Context, target_or_url: str = None) -> None:
+    try:
+        raw = await _fetch_image_for_filter(ctx, target_or_url)
+        gray = Image.open(io.BytesIO(raw)).convert("L").convert("RGBA")
+        buf = io.BytesIO()
+        gray.save(buf, format="PNG")
+        buf.seek(0)
+        await ctx.send(file=discord.File(buf, filename="grayscale.png"))
+    except Exception as exc:
+        await ctx.send(f"تعذر تحويل الصورة للرمادي: {exc}")
+
+
+@bot.command(name="roll")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_roll_command(ctx: commands.Context, sides: int = 6) -> None:
+    max_val = max(2, min(1000, int(sides)))
+    await ctx.send(f"نتيجة رمي النرد (1-{max_val}): **{random.randint(1, max_val)}**")
+
+
+@bot.command(name="myinv")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_myinv_command(ctx: commands.Context) -> None:
+    stats = compute_smart_member_stats(ctx.guild.id, ctx.author.id)
+    await ctx.send(f"عدد دعواتك الحالية: **{stats[0]}**")
+
+
+@bot.command(name="top-invites")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_top_invites_command(ctx: commands.Context) -> None:
+    totals = defaultdict(int)
+    for (gid, uid), cnt in invite_use_counts.items():
+        if gid == ctx.guild.id:
+            totals[uid] += cnt
+    try:
+        for inv in await ctx.guild.invites():
+            if inv.inviter and inv.uses:
+                totals[inv.inviter.id] = max(totals[inv.inviter.id], inv.uses)
+    except Exception:
+        pass
+    ranked = sorted(totals.items(), key=lambda x: x[1], reverse=True)[:10]
+    if not ranked:
+        await ctx.send("لا توجد بيانات دعوات مسجلة حالياً.")
+        return
+    lines = [f"**{i+1}.** <@{uid}> — **{cnt}** دعوة" for i, (uid, cnt) in enumerate(ranked)]
+    await ctx.send(embed=discord.Embed(title="ترتيب الأعضاء حسب الدعوات", description="\n".join(lines), color=discord.Color.gold()))
+
+
+@bot.command(name="msg")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_msg_command(ctx: commands.Context, member: discord.Member = None, *, text: str = None) -> None:
+    if member is None or not text or not text.strip():
+        await ctx.send("الاستخدام الصحيح: `-msg @عضو النص`")
+        return
+    try:
+        await member.send(text.strip())
+        await ctx.send(f"تم إرسال الرسالة الخاصة إلى {member.mention}.")
+    except discord.Forbidden:
+        await ctx.send(f"تعذر إرسال رسالة خاصة إلى {member.mention} (الخاص مغلق).")
+
+
+@bot.command(name="level")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_level_command(ctx: commands.Context, member=None) -> None:
+    target = resolve_target_member(ctx, member)
+    stats = compute_smart_member_stats(ctx.guild.id, target.id)
+    embed = discord.Embed(title=f"مستوى ورتبة {target.display_name}", color=discord.Color.purple())
+    embed.add_field(name="مستوى الشات", value=f"{stats[7]} lvl (ex: {stats[8]})", inline=True)
+    embed.add_field(name="مستوى الفويس", value=f"{stats[4]} lvl (ex: {stats[5]})", inline=True)
+    embed.add_field(name="النقاط", value=str(get_total_user_points(ctx.guild.id, target.id)), inline=True)
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="toplevel")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_toplevel_command(ctx: commands.Context, period: str = "weekly") -> None:
+    mode = period.strip().lower() if period else "weekly"
+    if mode not in {"daily", "weekly"}:
+        mode = "weekly"
+    scores = []
+    for m in ctx.guild.members:
+        if not m.bot:
+            st = compute_smart_member_stats(ctx.guild.id, m.id)
+            score = st[8] + st[5] * 5
+            if score > 0:
+                scores.append((m, st[7], score))
+    scores.sort(key=lambda x: x[2], reverse=True)
+    top_list = scores[:10]
+    if not top_list:
+        await ctx.send("لا يوجد تفاعل كافٍ لعرض المتصدرين.")
+        return
+    lines = [f"**{i+1}.** {m.mention} — لفل شات `{lvl}` (`{sc}` XP)" for i, (m, lvl, sc) in enumerate(top_list)]
+    await ctx.send(embed=discord.Embed(title=f"متصدرين اللفلات ({mode})", description="\n".join(lines), color=discord.Color.blue()))
+
+
+# --- أوامر الرولات ---
+
+@bot.command(name="role")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_role_command(ctx: commands.Context, member: discord.Member = None, *, role_arg: str = None) -> None:
+    target = resolve_target_member(ctx, member) if member else None
+    role = _extract_role_from_args(ctx, role_arg or "")
+    if target is None or role is None:
+        await ctx.send("الاستخدام الصحيح: `-role @عضو @رول`")
+        return
+    try:
+        if role in target.roles:
+            await target.remove_roles(role, reason=f"سحب رول بواسطة {ctx.author}")
+            await ctx.send(f"تم سحب رول {role.mention} من {target.mention}.")
+        else:
+            await target.add_roles(role, reason=f"إعطاء رول بواسطة {ctx.author}")
+            await ctx.send(f"تم إعطاء رول {role.mention} إلى {target.mention}.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية أو ترتيب كافٍ لإدارة هذا الرول.")
+
+
+@bot.command(name="addrole")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_addrole_command(ctx: commands.Context, color_hex: str = None, *, role_name: str = None) -> None:
+    if not role_name or not role_name.strip():
+        await ctx.send("الاستخدام الصحيح: `-addrole #لون اسم_الرول`")
+        return
+    parsed_color = parse_hex_color(color_hex or "")
+    if parsed_color is None:
+        await ctx.send("صيغة اللون غير صحيحة، مثال: `#ff0000`")
+        return
+    try:
+        created = await ctx.guild.create_role(name=role_name.strip(), color=parsed_color, reason=f"إنشاء رول بواسطة {ctx.author}")
+        await ctx.send(f"تم إنشاء الرول {created.mention} بنجاح.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Manage Roles.")
+
+
+@bot.command(name="srole")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_srole_command(ctx: commands.Context, *, role_name: str = None) -> None:
+    if not role_name or not role_name.strip():
+        await ctx.send("الاستخدام الصحيح: `-srole اسم_الرول`")
+        return
+    try:
+        created = await ctx.guild.create_role(name=role_name.strip(), reason=f"إنشاء سريع بواسطة {ctx.author}")
+        await ctx.send(f"تم إنشاء الرول السريع {created.mention}.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Manage Roles.")
+
+
+@bot.command(name="roleall")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_roleall_command(ctx: commands.Context, *, role_arg: str = None) -> None:
+    role = _extract_role_from_args(ctx, role_arg or "")
+    if role is None:
+        await ctx.send("الاستخدام الصحيح: `-roleall @رول`")
+        return
+    if role >= ctx.guild.me.top_role:
+        await ctx.send("ترتيب الرول أعلى أو مساوٍ لرول البوت.")
+        return
+    status_msg = await ctx.send(f"جاري إعطاء رول {role.mention} للأعضاء...")
+    added = 0
+    for m in ctx.guild.members:
+        if not m.bot and role not in m.roles:
+            try:
+                await m.add_roles(role, reason=f"roleall بواسطة {ctx.author}")
+                added += 1
+                await asyncio.sleep(0.4)
+            except discord.Forbidden:
+                pass
+    await status_msg.edit(content=f"تم إعطاء رول {role.mention} لـ **{added}** عضو.")
+
+
+@bot.command(name="roleremove")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_roleremove_command(ctx: commands.Context, *, role_arg: str = None) -> None:
+    role = _extract_role_from_args(ctx, role_arg or "")
+    if role is None:
+        await ctx.send("الاستخدام الصحيح: `-roleremove @رول`")
+        return
+    if role >= ctx.guild.me.top_role:
+        await ctx.send("ترتيب الرول أعلى أو مساوٍ لرول البوت.")
+        return
+    status_msg = await ctx.send(f"جاري سحب رول {role.mention} من الأعضاء...")
+    removed = 0
+    for m in ctx.guild.members:
+        if role in m.roles:
+            try:
+                await m.remove_roles(role, reason=f"roleremove بواسطة {ctx.author}")
+                removed += 1
+                await asyncio.sleep(0.4)
+            except discord.Forbidden:
+                pass
+    await status_msg.edit(content=f"تم سحب رول {role.mention} من **{removed}** عضو.")
+
+
+@bot.command(name="check")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_role_check_command(ctx: commands.Context, *, role_arg: str = None) -> None:
+    role = _extract_role_from_args(ctx, role_arg or "")
+    if role is None:
+        await ctx.send("الاستخدام الصحيح: `-check @رول`")
+        return
+    members_with_role = [m.mention for m in role.members]
+    preview = ", ".join(members_with_role[:25]) or "لا يوجد أعضاء"
+    embed = discord.Embed(title=f"أعضاء رول {role.name} ({len(members_with_role)})", description=preview, color=role.color if role.color.value else discord.Color.blurple())
+    await ctx.send(embed=embed)
+
+
+async def _assign_named_role(ctx: commands.Context, member: discord.Member, role_name: str) -> None:
+    role = discord.utils.find(lambda r: r.name.lower() == role_name.lower(), ctx.guild.roles)
+    if role is None:
+        try:
+            role = await ctx.guild.create_role(name=role_name, reason=f"إنشاء رول {role_name} تلقائياً")
+        except discord.Forbidden:
+            await ctx.send(f"الرول `{role_name}` غير موجود وتعذر إنشاؤه.")
+            return
+    try:
+        await member.add_roles(role, reason=f"إعطاء رول {role_name} بواسطة {ctx.author}")
+        await ctx.send(f"تم إعطاء رول {role.mention} إلى {member.mention}.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية أو ترتيب كافٍ لإعطاء الرول.")
+
+
+@bot.command(name="here")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_here_role_command(ctx: commands.Context, member: discord.Member = None) -> None:
+    target = resolve_target_member(ctx, member)
+    await _assign_named_role(ctx, target, "Here")
+
+
+@bot.command(name="pic")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_pic_role_command(ctx: commands.Context, member: discord.Member = None) -> None:
+    target = resolve_target_member(ctx, member)
+    await _assign_named_role(ctx, target, "pic")
+
+
+@bot.command(name="live")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_live_role_command(ctx: commands.Context, member: discord.Member = None) -> None:
+    target = resolve_target_member(ctx, member)
+    await _assign_named_role(ctx, target, "live")
+
+
+@bot.command(name="nick")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_nick_command(ctx: commands.Context, member: discord.Member = None, *, new_nick: str = None) -> None:
+    target = resolve_target_member(ctx, member)
+    try:
+        await target.edit(nick=new_nick.strip() if new_nick else None, reason=f"تغيير اسم بواسطة {ctx.author}")
+        await ctx.send(f"تم تحديث اسم {target.mention}.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Manage Nicknames أو ترتيب كافٍ.")
+
+
+PALETTE_COLORS = [
+    ("أحمر", 0xE74C3C),
+    ("أزرق", 0x3498DB),
+    ("أخضر", 0x2ECC71),
+    ("أصفر", 0xF1C40F),
+    ("بنفسجي", 0x9B59B6),
+    ("برتقالي", 0xE67E22),
+    ("وردي", 0xFF69B4),
+    ("سماوي", 0x1ABC9C),
+    ("أبيض", 0xECF0F1),
+    ("رمادي", 0x95A5A6),
+]
+
+
+@bot.command(name="colors")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_colors_command(ctx: commands.Context) -> None:
+    lines = [f"`{idx+1}` — **{name}** (`#{val:06X}`)" for idx, (name, val) in enumerate(PALETTE_COLORS)]
+    await ctx.send(embed=discord.Embed(title="علبة ألوان السيرفر", description="\n".join(lines), color=discord.Color.random()))
+
+
+@bot.command(name="color")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_color_command(ctx: commands.Context, index: int = None) -> None:
+    if index is None or index < 1 or index > len(PALETTE_COLORS):
+        await ctx.send(f"اختر رقماً من 1 إلى {len(PALETTE_COLORS)} باستخدام `-color <رقم>`.")
+        return
+    name, val = PALETTE_COLORS[index - 1]
+    role_title = f"Color-{name}"
+    role = discord.utils.find(lambda r: r.name.lower() == role_title.lower(), ctx.guild.roles)
+    if role is None:
+        try:
+            role = await ctx.guild.create_role(name=role_title, color=discord.Color(val), reason="رتبة لون")
+        except discord.Forbidden:
+            await ctx.send("ليس لدى البوت صلاحية إنشاء رول اللون.")
+            return
+    for _, pval in PALETTE_COLORS:
+        old_r = discord.utils.find(lambda r: r.name.lower() == f"color-{PALETTE_COLORS[PALETTE_COLORS.index((_, pval))][0].lower()}", ctx.guild.roles)
+        if old_r and old_r in ctx.author.roles:
+            try:
+                await ctx.author.remove_roles(old_r)
+            except discord.Forbidden:
+                pass
+    try:
+        await ctx.author.add_roles(role)
+        await ctx.send(f"تم إعطاؤك لون **{name}** ({role.mention}).")
+    except discord.Forbidden:
+        await ctx.send("تعذر إضافة رول اللون.")
+
+
+class ColorSelectView(discord.ui.View):
+    def __init__(self, author_id: int):
+        super().__init__(timeout=90.0)
+        self.author_id = author_id
+
+    @discord.ui.select(
+        placeholder="اختر لونك من القائمة...",
+        options=[
+            discord.SelectOption(label=f"{i+1}. {name}", value=str(i + 1))
+            for i, (name, _) in enumerate(PALETTE_COLORS)
+        ],
+    )
+    async def select_color(self, interaction: discord.Interaction, select: discord.ui.Select) -> None:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("هذه القائمة مخصصة لصاحب الأمر فقط.", ephemeral=True)
+            return
+        idx = int(select.values[0]) - 1
+        name, val = PALETTE_COLORS[idx]
+        role_title = f"Color-{name}"
+        role = discord.utils.find(lambda r: r.name.lower() == role_title.lower(), interaction.guild.roles)
+        if role is None:
+            role = await interaction.guild.create_role(name=role_title, color=discord.Color(val), reason="رتبة لون تفاعلية")
+        await interaction.user.add_roles(role)
+        await interaction.response.send_message(f"تم تطبيق اللون **{name}**.", ephemeral=True)
+
+
+@bot.command(name="mcolors")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_mcolors_command(ctx: commands.Context) -> None:
+    await ctx.send("اختر لونك من القائمة التفاعلية:", view=ColorSelectView(ctx.author.id))
+
+
+@bot.command(name="ctcolors")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_ctcolors_command(ctx: commands.Context) -> None:
+    created = 0
+    for name, val in PALETTE_COLORS:
+        r_name = f"Color-{name}"
+        if discord.utils.find(lambda r: r.name.lower() == r_name.lower(), ctx.guild.roles) is None:
+            try:
+                await ctx.guild.create_role(name=r_name, color=discord.Color(val), reason="إنشاء رتب الألوان تلقائياً")
+                created += 1
+                await asyncio.sleep(0.3)
+            except discord.Forbidden:
+                break
+    await ctx.send(f"تم إنشاء **{created}** رتبة لون جديدة.")
+
+
+@bot.command(name="rolebc")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_rolebc_command(ctx: commands.Context, role_id_or_mention: str = None, *, broadcast_msg: str = None) -> None:
+    role = _extract_role_from_args(ctx, role_id_or_mention or "")
+    if role is None or not broadcast_msg or not broadcast_msg.strip():
+        await ctx.send("الاستخدام الصحيح: `-rolebc <Role_ID/@role> <الرسالة>`")
+        return
+    sent_ok = 0
+    sent_fail = 0
+    for m in role.members:
+        if not m.bot:
+            try:
+                await m.send(broadcast_msg.strip())
+                sent_ok += 1
+                await asyncio.sleep(0.5)
+            except discord.Forbidden:
+                sent_fail += 1
+    await ctx.send(f"اكتمل البث لرول {role.mention}: نجح **{sent_ok}** | تعذر **{sent_fail}**.")
+
+
+# --- أوامر الترحيب ---
+
+@bot.command(name="toggle-wlc")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_toggle_wlc_command(ctx: commands.Context, state: str = None) -> None:
+    s = (state or "").strip().lower()
+    if s in {"on", "تشغيل", "enable", "true"}:
+        welcome_settings["enabled"] = True
+    elif s in {"off", "ايقاف", "إيقاف", "disable", "false"}:
+        welcome_settings["enabled"] = False
+    else:
+        welcome_settings["enabled"] = not bool(welcome_settings.get("enabled", True))
+    save_welcome_config(welcome_settings)
+    await ctx.send(f"حالة نظام الترحيب الآن: **{'مفعل' if welcome_settings['enabled'] else 'متوقف'}**")
+
+
+@bot.command(name="channel-wlc")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_channel_wlc_command(ctx: commands.Context, channel_arg: str = None) -> None:
+    ch = _extract_text_channel_from_text(ctx, channel_arg or "") or (ctx.channel if isinstance(ctx.channel, discord.TextChannel) else None)
+    if ch is None:
+        await ctx.send("حدد قناة نصية صالحة.")
+        return
+    welcome_settings["channel_id"] = ch.id
+    save_welcome_config(welcome_settings)
+    await ctx.send(f"تم تحديد قناة الترحيب: {ch.mention}")
+
+
+@bot.command(name="img-wlc")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_img_wlc_command(ctx: commands.Context, url: str = None) -> None:
+    if not url or not url.strip().startswith(("http://", "https://")):
+        await ctx.send("يرجى إرسال رابط صورة صحيح يبدأ بـ http أو https.")
+        return
+    welcome_settings["image_url"] = url.strip()
+    save_welcome_config(welcome_settings)
+    await ctx.send("تم تحديث صورة خلفية الترحيب.")
+
+
+@bot.command(name="message-wlc")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_message_wlc_command(ctx: commands.Context, *, welcome_text: str = None) -> None:
+    if not welcome_text or not welcome_text.strip():
+        await ctx.send("اكتب نص رسالة الترحيب بعد الأمر.")
+        return
+    welcome_settings["message"] = welcome_text.strip()
+    save_welcome_config(welcome_settings)
+    await ctx.send("تم تحديث نص رسالة الترحيب.")
+
+
+@bot.command(name="settings-wlc")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_settings_wlc_command(ctx: commands.Context) -> None:
+    ch_id = welcome_settings.get("channel_id")
+    ch_txt = f"<#{ch_id}>" if ch_id else "افتراضي"
+    embed = discord.Embed(title="إعدادات الترحيب الحالية", color=discord.Color.teal())
+    embed.add_field(name="الحالة", value="مفعل" if welcome_settings.get("enabled", True) else "متوقف", inline=True)
+    embed.add_field(name="القناة", value=ch_txt, inline=True)
+    embed.add_field(name="الصورة", value=welcome_settings.get("image_url") or "بدون صورة", inline=False)
+    embed.add_field(name="الرسالة", value=str(welcome_settings.get("message") or ""), inline=False)
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="wlc-info")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_wlc_info_command(ctx: commands.Context) -> None:
+    embed = discord.Embed(title="دليل المتغيرات المتاحة للترحيب", color=discord.Color.teal())
+    embed.add_field(name="المتغيرات", value="`{user}` منشن العضو\n`{username}` اسم الحساب\n`{display_name}` الاسم الظاهر\n`{server}` اسم السيرفر\n`{count}` عدد الأعضاء\n`{id}` معرف العضو", inline=False)
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="t")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_test_wlc_command(ctx: commands.Context, member: discord.Member = None) -> None:
+    target = resolve_target_member(ctx, member)
+    res = await _send_welcome_for_member(ctx.guild, target, test_channel=ctx.channel)
+    if res == "sent":
+        await ctx.send("تم إرسال تجربة الترحيب.", delete_after=4)
+
+
+@bot.command(name="restart-wec")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_restart_wec_command(ctx: commands.Context) -> None:
+    welcome_settings.clear()
+    welcome_settings.update(load_welcome_config())
+    welcome_settings["enabled"] = True
+    welcome_settings["channel_id"] = None
+    welcome_settings["image_url"] = ""
+    welcome_settings["message"] = "أهلاً بك {user} في {server}! رقمك: {count}"
+    save_welcome_config(welcome_settings)
+    await ctx.send("تمت إعادة ضبط إعدادات الترحيب للوضع الافتراضي.")
+
+
+# --- أوامر النقاط ---
+
+@bot.command(name="نقاطي")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_my_points_command(ctx: commands.Context) -> None:
+    pts = get_total_user_points(ctx.guild.id, ctx.author.id)
+    await ctx.send(f"نقاطك الحالية يا {ctx.author.mention}: **{pts}** نقطة")
+
+
+@bot.command(name="توب")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_top_points_command(ctx: commands.Context) -> None:
+    rows = []
+    for m in ctx.guild.members:
+        if not m.bot:
+            p = get_total_user_points(ctx.guild.id, m.id)
+            if p > 0:
+                rows.append((m, p))
+    rows.sort(key=lambda x: x[1], reverse=True)
+    if not rows:
+        await ctx.send("لا توجد نقاط مسجلة حالياً.")
+        return
+    lines = [f"**{i+1}.** {m.mention} — **{p}** نقطة" for i, (m, p) in enumerate(rows[:10])]
+    await ctx.send(embed=discord.Embed(title="ترتيب الأعضاء حسب النقاط", description="\n".join(lines), color=discord.Color.gold()))
+
+
+@bot.command(name="come")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_come_command(ctx: commands.Context, member: discord.Member = None) -> None:
+    target = resolve_target_member(ctx, member) if member else None
+    if target is None:
+        await ctx.send("الاستخدام الصحيح: `-come @عضو`")
+        return
+    vc_name = ctx.author.voice.channel.mention if (ctx.author.voice and ctx.author.voice.channel) else ctx.channel.mention
+    try:
+        await target.send(f"تمت مناداتك إلى {vc_name} في سيرفر **{ctx.guild.name}** بواسطة {ctx.author}.")
+        await ctx.send(f"تم إرسال مناداة إلى {target.mention}.")
+    except discord.Forbidden:
+        await ctx.send(f"{target.mention} تعذر إرسال خاص له، تمت مناداته هنا.")
+
+
+# --- أوامر الإدارة ---
+
+@bot.command(name="mute")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_text_mute_command(ctx: commands.Context, member: discord.Member = None, duration: str = "10m", *, reason: str = "إسكات كتابي") -> None:
+    target = resolve_target_member(ctx, member) if member else None
+    if target is None:
+        await ctx.send("الاستخدام الصحيح: `-mute @عضو [مدة] [سبب]`")
+        return
+    secs = parse_duration_seconds(duration) or 600
+    until = discord.utils.utcnow() + datetime.timedelta(seconds=min(secs, 2419200))
+    try:
+        await target.timeout(until, reason=f"{reason} (بواسطة {ctx.author})")
+        await ctx.send(f"تم إسكات {target.mention} كتابياً لمدة `{duration}`.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Moderate Members أو ترتيب كافٍ.")
+
+
+@bot.command(name="unmute")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_text_unmute_command(ctx: commands.Context, member: discord.Member = None) -> None:
+    target = resolve_target_member(ctx, member) if member else None
+    if target is None:
+        await ctx.send("الاستخدام الصحيح: `-unmute @عضو`")
+        return
+    try:
+        await target.timeout(None, reason=f"فك إسكات بواسطة {ctx.author}")
+        await ctx.send(f"تم فك الإسكات الكتابي عن {target.mention}.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية لفك الإسكات.")
+
+
+@bot.command(name="vmute")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_vmute_command(ctx: commands.Context, member: discord.Member = None, *, reason: str = "إسكات صوتي") -> None:
+    target = resolve_target_member(ctx, member) if member else None
+    if target is None or target.voice is None or target.voice.channel is None:
+        await ctx.send("العضو غير متصل بقناة صوتية.")
+        return
+    try:
+        await target.edit(mute=True, reason=reason)
+        await ctx.send(f"تم إسكات {target.mention} صوتياً.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Mute Members.")
+
+
+@bot.command(name="vunmute")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_vunmute_command(ctx: commands.Context, member: discord.Member = None) -> None:
+    target = resolve_target_member(ctx, member) if member else None
+    if target is None or target.voice is None or target.voice.channel is None:
+        await ctx.send("العضو غير متصل بقناة صوتية.")
+        return
+    try:
+        await target.edit(mute=False, reason=f"فك إسكات صوتي بواسطة {ctx.author}")
+        await ctx.send(f"تم فك الإسكات الصوتي عن {target.mention}.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Mute Members.")
+
+
+@bot.command(name="timeout")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_timeout_command(ctx: commands.Context, member: discord.Member = None, duration: str = "10m", *, reason: str = "تايم أوت") -> None:
+    await extra_text_mute_command(ctx, member=member, duration=duration, reason=reason)
+
+
+@bot.command(name="remove-warn")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_remove_warn_indexed_command(ctx: commands.Context, member: discord.Member = None, warn_index: int = None) -> None:
+    target = resolve_target_member(ctx, member) if member else None
+    if target is None or warn_index is None or warn_index < 1:
+        await ctx.send("الاستخدام الصحيح: `-remove-warn @عضو <رقم التحذير>`")
+        return
+    entry = get_member_warning_entry(ctx.guild.id, target.id)
+    reasons = list(entry.get("reasons", []))
+    if warn_index > len(reasons):
+        await ctx.send(f"رقم التحذير غير موجود. التحذيرات المسجلة حالياً: {len(reasons)}.")
+        return
+    removed_reason = reasons.pop(warn_index - 1)
+    entry["reasons"] = reasons
+    entry["count"] = max(0, int(entry.get("count", 0)) - 1)
+    save_warnings_data(warnings_records)
+    await ctx.send(f"تم حذف التحذير رقم `{warn_index}` ({removed_reason}) من {target.mention}. المتبقي: **{entry['count']}**.")
+
+
+@bot.command(name="lock")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_lock_command(ctx: commands.Context) -> None:
+    if not isinstance(ctx.channel, discord.TextChannel):
+        return
+    try:
+        await ctx.channel.set_permissions(ctx.guild.default_role, send_messages=False, reason=f"قفل القناة بواسطة {ctx.author}")
+        await ctx.send("تم قفل القناة الحالية.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Manage Channels.")
+
+
+@bot.command(name="unlock")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_unlock_command(ctx: commands.Context) -> None:
+    if not isinstance(ctx.channel, discord.TextChannel):
+        return
+    try:
+        await ctx.channel.set_permissions(ctx.guild.default_role, send_messages=None, reason=f"فتح القناة بواسطة {ctx.author}")
+        await ctx.send("تم فتح القناة الحالية.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Manage Channels.")
+
+
+@bot.command(name="hide")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_hide_command(ctx: commands.Context) -> None:
+    if not isinstance(ctx.channel, discord.TextChannel):
+        return
+    try:
+        await ctx.channel.set_permissions(ctx.guild.default_role, view_channel=False, reason=f"إخفاء القناة بواسطة {ctx.author}")
+        await ctx.send("تم إخفاء القناة الحالية.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Manage Channels.")
+
+
+@bot.command(name="show")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_show_command(ctx: commands.Context) -> None:
+    if not isinstance(ctx.channel, discord.TextChannel):
+        return
+    try:
+        await ctx.channel.set_permissions(ctx.guild.default_role, view_channel=None, reason=f"إظهار القناة بواسطة {ctx.author}")
+        await ctx.send("تم إظهار القناة الحالية.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Manage Channels.")
+
+
+@bot.command(name="slowmode")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_slowmode_command(ctx: commands.Context, seconds: int = 0) -> None:
+    if not isinstance(ctx.channel, discord.TextChannel):
+        return
+    delay = max(0, min(21600, int(seconds)))
+    try:
+        await ctx.channel.edit(slowmode_delay=delay, reason=f"تعديل slowmode بواسطة {ctx.author}")
+        await ctx.send(f"تم ضبط وضع الإبطاء على **{delay}** ثانية.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Manage Channels.")
+
+
+@bot.command(name="disapplay")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_disapplay_command(ctx: commands.Context) -> None:
+    RESTRICTED_CHAT_GUILDS.add(ctx.guild.id)
+    await ctx.send("تم تعطيل المنشن والصور والروابط للأعضاء العاديين في الشات.")
+
+
+@bot.command(name="applay")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_applay_command(ctx: commands.Context) -> None:
+    RESTRICTED_CHAT_GUILDS.discard(ctx.guild.id)
+    await ctx.send("تم تفعيل المنشن والصور والروابط للأعضاء العاديين في الشات.")
+
+
+@bot.command(name="say")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_say_command(ctx: commands.Context, *, text: str = None) -> None:
+    if not text or not text.strip():
+        return
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+    await ctx.send(text.strip())
+
+
+@bot.command(name="line")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_line_command(ctx: commands.Context) -> None:
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+    await ctx.send("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+
+@bot.command(name="move")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_move_command(ctx: commands.Context, member: discord.Member = None, channel_arg: str = None) -> None:
+    target = resolve_target_member(ctx, member) if member else None
+    vc = _extract_voice_channel_from_text(ctx, channel_arg or "") or (ctx.author.voice.channel if ctx.author.voice else None)
+    if target is None or not isinstance(vc, discord.VoiceChannel):
+        await ctx.send("الاستخدام الصحيح: `-move @عضو <قناة صوتية>`")
+        return
+    try:
+        await target.move_to(vc, reason=f"نقل بواسطة {ctx.author}")
+        await ctx.send(f"تم نقل {target.mention} إلى {vc.mention}.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Move Members.")
+
+
+@bot.command(name="moveme")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_moveme_command(ctx: commands.Context, member: discord.Member = None) -> None:
+    target = resolve_target_member(ctx, member) if member else None
+    if target is None or target.voice is None or target.voice.channel is None:
+        await ctx.send("العضو غير متصل بقناة صوتية.")
+        return
+    try:
+        await ctx.author.move_to(target.voice.channel, reason=f"moveme بواسطة {ctx.author}")
+        await ctx.send(f"تم نقلك إلى قناة {target.voice.channel.mention}.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Move Members.")
+
+
+@bot.command(name="voiceroom")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_voiceroom_command(ctx: commands.Context) -> None:
+    lines = []
+    for vc in ctx.guild.voice_channels:
+        names = ", ".join(m.display_name for m in vc.members if not m.bot) or "فارغة"
+        lines.append(f"**{vc.name}** ({len([m for m in vc.members if not m.bot])}): {names}")
+    await ctx.send(embed=discord.Embed(title="أعضاء الغرف الصوتية", description="\n".join(lines) or "لا توجد غرف صوتية", color=discord.Color.blurple()))
+
+
+@bot.command(name="unban")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_unban_command(ctx: commands.Context, user_id: int = None) -> None:
+    if user_id is None:
+        await ctx.send("الاستخدام الصحيح: `-unban <ID>`")
+        return
+    try:
+        user_obj = await bot.fetch_user(user_id)
+        await ctx.guild.unban(user_obj, reason=f"رفع حظر بواسطة {ctx.author}")
+        await ctx.send(f"تم رفع الحظر عن `{user_id}`.")
+    except Exception as exc:
+        await ctx.send(f"تعذر رفع الحظر: {exc}")
+
+
+@bot.command(name="unban-all")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_unban_all_command(ctx: commands.Context) -> None:
+    unbanned = 0
+    try:
+        async for entry in ctx.guild.bans():
+            try:
+                await ctx.guild.unban(entry.user, reason=f"unban-all بواسطة {ctx.author}")
+                unbanned += 1
+                await asyncio.sleep(0.4)
+            except discord.Forbidden:
+                pass
+        await ctx.send(f"تم رفع الحظر عن **{unbanned}** عضو.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Ban Members.")
+
+
+@bot.command(name="allbans")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_allbans_command(ctx: commands.Context) -> None:
+    try:
+        entries = [f"`{b.user.id}` — {b.user}" async for b in ctx.guild.bans()]
+        if not entries:
+            await ctx.send("لا توجد حسابات محظورة حالياً.")
+            return
+        await ctx.send(embed=discord.Embed(title=f"قائمة المحظورين ({len(entries)})", description="\n".join(entries[:25]), color=discord.Color.dark_grey()))
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Ban Members.")
+
+
+# --- أوامر الإدارة العليا ---
+
+@bot.command(name="ban")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_ban_command(ctx: commands.Context, member: discord.Member = None, *, reason: str = "مخالفة قوانين السيرفر") -> None:
+    target = resolve_target_member(ctx, member) if member else None
+    if target is None:
+        await ctx.send("الاستخدام الصحيح: `-ban @عضو [السبب]`")
+        return
+    try:
+        await target.ban(reason=f"{reason} (بواسطة {ctx.author})")
+        await ctx.send(f"تم حظر {target.mention} نهائياً. السبب: {reason}")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Ban Members أو ترتيب كافٍ.")
+
+
+@bot.command(name="kick")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_kick_command(ctx: commands.Context, member: discord.Member = None, *, reason: str = "مخالفة قوانين السيرفر") -> None:
+    target = resolve_target_member(ctx, member) if member else None
+    if target is None:
+        await ctx.send("الاستخدام الصحيح: `-kick @عضو [السبب]`")
+        return
+    try:
+        await target.kick(reason=f"{reason} (بواسطة {ctx.author})")
+        await ctx.send(f"تم طرد {target.mention} من السيرفر. السبب: {reason}")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Kick Members أو ترتيب كافٍ.")
+
+
+@bot.command(name="unprison")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_unprison_command(ctx: commands.Context, member=None) -> None:
+    await unjail_command(ctx, member=member)
+
+
 def main() -> None:
     raw_token = os.getenv(TOKEN_ENV_VAR)
     token = raw_token.strip().strip('"').strip("'") if raw_token else ""
