@@ -106,7 +106,7 @@ def save_extra_points(data: dict) -> None:
 def has_high_staff_role(member: discord.abc.User) -> bool:
     if not isinstance(member, discord.Member):
         return False
-    return any(role.name.strip().lower() == ALLOWED_
+return any(role.name.strip().lower() == ALLOWED_ROLE_NAME for role in member.roles)
 def is_high_staff_check():
     async def predicate(ctx: commands.Context) -> bool:
         if not has_high_staff_role(ctx.author):
