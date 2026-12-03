@@ -355,56 +355,29 @@ async def build_banner_attachment(guild: discord.Guild) -> discord.File:
     return generate_sudanship_shiny_banner()
 
 
-async def build_top10_leaderboard_image(guild_name: str, subtitle: str, rows: list, filename: str = "top10.png") -> discord.File:
-    width, height = 980, 680
-    img = Image.new("RGB", (width, height), (13, 15, 20))
-    draw = ImageDraw.Draw(img)
+async def send_leaderboard_embed_with_banner(
+    ctx: commands.Context,
+    title: str,
+    subtitle: str,
+    entries: list,
+    color: discord.Color = discord.Color.gold(),
+) -> None:
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    lines = []
+    for idx, (user_id, metric_text) in enumerate(entries[:10], start=1):
+        badge = medals.get(idx, f"**#{idx}**")
+        lines.append(f"{badge} <@{user_id}> — **{metric_text}**")
 
-    for layer in range(14):
-        y_base = 35 + layer * 48
-        pts = []
-        for x in range(0, width + 32, 32):
-            wave = int(18 * math.sin((x + layer * 55) * 0.009))
-            pts.append((x, y_base + wave))
-        shade = 20 + (layer % 3) * 4
-        draw.line(pts, fill=(shade, shade + 2, shade + 6), width=2)
-
-    draw.rounded_rectangle([24, 20, width - 24, height - 20], radius=24, fill=(22, 25, 33), outline=(220, 226, 238), width=3)
-    draw.rounded_rectangle([44, 36, width - 44, 126], radius=18, fill=(14, 16, 22), outline=(85, 92, 110), width=2)
-
-    title_font = load_font(34, bold=True)
-    sub_font = load_font(22, bold=False)
-    row_font = load_font(22, bold=True)
-    val_font = load_font(21, bold=False)
-
-    draw_centered_text(draw, width // 2, 66, guild_name[:32], title_font, (255, 255, 255))
-    draw_centered_text(draw, width // 2, 104, subtitle, sub_font, (195, 205, 222))
-
-    top_rows = rows[:10]
-    for idx in range(10):
-        y0 = 142 + idx * 50
-        y1 = y0 + 42
-        bg_col = (30, 34, 45) if idx % 2 == 0 else (25, 28, 38)
-        border_col = (245, 197, 66) if idx == 0 else ((192, 198, 210) if idx == 1 else ((205, 138, 82) if idx == 2 else (56, 62, 76)))
-        draw.rounded_rectangle([48, y0, width - 48, y1], radius=12, fill=bg_col, outline=border_col, width=2)
-
-        rank_txt = f"#{idx + 1}"
-        draw.text((68, y0 + 9), rank_txt, fill=border_col, font=row_font)
-
-        if idx < len(top_rows):
-            name_str, score_str = top_rows[idx]
-            safe_name = str(name_str)[:26]
-            draw.text((140, y0 + 9), safe_name, fill=(248, 250, 255), font=row_font)
-            sbbox = draw.textbbox((0, 0), str(score_str), font=val_font)
-            sw = sbbox[2] - sbbox[0]
-            draw.text((width - 72 - sw, y0 + 10), str(score_str), fill=(175, 225, 195), font=val_font)
-        else:
-            draw.text((140, y0 + 9), "---", fill=(110, 116, 130), font=row_font)
-
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    buf.seek(0)
-    return discord.File(buf, filename=filename)
+    body = "\n\n".join(lines) if lines else "لا يوجد متصدرون مسجلون حالياً."
+    banner_file = await build_banner_attachment(ctx.guild)
+    embed = discord.Embed(
+        title=f"## {title}",
+        description=f"**{subtitle}**\n\n{body}",
+        color=color,
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_image(url=f"attachment://{banner_file.filename}")
+    await ctx.send(embed=embed, file=banner_file)
 
 
 class BroadcastConfirmationView(discord.ui.View):
@@ -547,8 +520,11 @@ class ZajelSendModal(discord.ui.Modal, title="ارسال رسالة زاجل"):
             await interaction.response.send_message("نص الرسالة فارغ.", ephemeral=True)
             return
 
+        formatted_lines = [line.strip() for line in user_msg.splitlines() if line.strip()]
+        clean_body = "\n\n".join(formatted_lines) if formatted_lines else user_msg
+
         dm_embed = discord.Embed(
-            description=f"مرحبا انا زاجل اسف لازعاجك ولكن لديك رسالة خاصة :\n\n{user_msg}",
+            description=f"## {clean_body}",
             color=discord.Color.dark_theme(),
             timestamp=discord.utils.utcnow(),
         )
@@ -608,7 +584,7 @@ class AdminControlPanelView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="تسجيل حضور", style=discord.ButtonStyle.success, custom_id="sudanship_admin_checkin_btn")
+    @discord.ui.button(label="تسجيل حضور", style=discord.ButtonStyle.secondary, custom_id="sudanship_admin_checkin_btn")
     async def check_in_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         guild = interaction.guild
         if guild is None or not has_management_or_high_staff_role(interaction.user):
@@ -623,15 +599,16 @@ class AdminControlPanelView(discord.ui.View):
             "start_chat_msgs": chat_msg_counts.get(key, 0),
             "panel_channel_id": interaction.channel.id if interaction.channel else None,
             "completed": False,
+            "overdue_reported": False,
         }
+        no_checkin_reported.discard(key)
 
         tasks_embed = discord.Embed(
             title="تم تسجيل حضورك — المهام اليومية",
             description=(
                 "مهامك اليومية المطلوبة:\n"
                 "1. تقعد voice ساعة\n"
-                "2. تحريك chat 10 دقايق\n"
-                "3. تعمل streak\n\n"
+                "2. تحريك chat 10 دقايق\n\n"
                 "البوت يراقب تقدمك تلقائياً، وعند اكتمال المهام سيتم اشعارك وتسجيلها في اللوق."
             ),
             color=discord.Color.blue(),
@@ -646,27 +623,35 @@ class AdminControlPanelView(discord.ui.View):
             return
         await interaction.response.send_modal(AdminLeaveModal())
 
-    @discord.ui.button(label="شكوي", style=discord.ButtonStyle.danger, custom_id="sudanship_admin_complaint_btn")
+    @discord.ui.button(label="شكوي", style=discord.ButtonStyle.secondary, custom_id="sudanship_admin_complaint_btn")
     async def complaint_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not has_management_or_high_staff_role(interaction.user):
             await interaction.response.send_message("هذه اللوحة مخصصة للاداريين فقط.", ephemeral=True)
             return
         await interaction.response.send_modal(AdminComplaintModal())
 
-    @discord.ui.button(label="شرح الإدارة", style=discord.ButtonStyle.primary, custom_id="sudanship_admin_guide_btn")
+    @discord.ui.button(label="شرح الإدارة", style=discord.ButtonStyle.secondary, custom_id="sudanship_admin_guide_btn")
     async def guide_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not has_management_or_high_staff_role(interaction.user):
             await interaction.response.send_message("هذه اللوحة مخصصة للاداريين فقط.", ephemeral=True)
             return
         guide_embed = discord.Embed(
-            title="دليل وشرح مهام الإدارة في sudanship",
             description=(
-                "1. تسجيل الحضور: اضغط زر تسجيل حضور قبل بدء شفتك ليحسب البوت مهامك.\n"
-                "2. المهام اليومية: التواجد في الفويس لمدة ساعة، التفاعل وتحريك الشات لمدة 10 دقائق، والحفاظ على الاستريك.\n"
-                "3. نظام العقوبات: استخدم -تحذير @العضو عند المخالفة، و -سجن @العضو عند التجاوزات الكبيرة.\n"
-                "4. الاجازات والشكاوى: استخدم ازرار اللوحة لرفع طلبك مباشرة للادارة العليا."
+                "## دليل وشرح مهام الادارة في sudanship\n\n"
+                "1.تسجيل الحضور:اظغط تسجيل حضور قبل بدء شفتك عشان لحسب البوت مهامك\n"
+                "2.المهام اليومية:\n"
+                ".*التواجد في الفويس لمدة ساعة\n"
+                ".*تحريك الشات لمدة 10 دقائق\n"
+                "3.تسجيل النقاط على point\n"
+                "4.يمنع الاساءة للاعضاء او مضايقتهم\n"
+                "5.يمنع استخدام timeout او ban الا للضرورة\n"
+                "6.يمنع دخول limit room ممتلئ\n\n"
+                "اذا لديك عذر انك لن تتواجد اظغط على طلب اجازة واشرح السبب\n"
+                "اذا لديك شكوي اظغط شكوي وسوف تراجعه الادارة العليا\n\n"
+                "نتمني لكم التوفيق جميعا\n\n"
+                "# Sudanship"
             ),
-            color=discord.Color.blurple(),
+            color=discord.Color.dark_theme(),
         )
         await interaction.response.send_message(embed=guide_embed, ephemeral=True)
 
@@ -734,6 +719,7 @@ extra_points_store = load_extra_points()
 RESTRICTED_CHAT_GUILDS = set()
 INVITE_CACHE = {}
 active_admin_duties = {}
+no_checkin_reported = set()
 
 PALETTE_COLORS = [
     ("أحمر", 0xE74C3C),
@@ -1016,13 +1002,11 @@ async def _check_and_complete_admin_duty(guild: discord.Guild, member_id: int) -
     voice_gained = cur_voice_secs - duty["start_voice_secs"]
     chat_msgs_gained = chat_msg_counts.get(key, 0) - duty["start_chat_msgs"]
     chat_span_secs = (now - duty["start_time"]).total_seconds() if chat_msgs_gained >= 2 else 0
-    has_streak = chat_msgs_gained >= 3 and voice_gained >= 60
 
     voice_done = voice_gained >= 3600
     chat_done = chat_msgs_gained >= 5 and chat_span_secs >= 600
-    streak_done = has_streak
 
-    if not (voice_done and chat_done and streak_done):
+    if not (voice_done and chat_done):
         return
 
     duty["completed"] = True
@@ -1057,11 +1041,68 @@ async def _check_and_complete_admin_duty(guild: discord.Guild, member_id: int) -
         log_embed.add_field(name="المدة المستغرقة", value=f"{elapsed_mins} دقيقة", inline=True)
         log_embed.add_field(name="وقت البداية", value=start_str, inline=True)
         log_embed.add_field(name="وقت الانتهاء", value=end_str, inline=True)
-        log_embed.add_field(name="الحالة", value="مكتمل (فويس ساعة + شات 10 دقائق + ستريك)", inline=False)
+        log_embed.add_field(name="الحالة", value="مكتمل (فويس ساعة + شات 10 دقائق)", inline=False)
         try:
             await log_ch.send(embed=log_embed)
         except discord.Forbidden:
             pass
+
+
+async def _process_overdue_admin_reports(guild: discord.Guild, now: datetime.datetime) -> None:
+    overdue_incomplete_mentions = []
+    no_checkin_mentions = []
+
+    for (gid, uid), duty in list(active_admin_duties.items()):
+        if gid != guild.id or duty.get("completed") or duty.get("overdue_reported"):
+            continue
+        elapsed_hours = (now - duty["start_time"]).total_seconds() / 3600.0
+        if elapsed_hours >= 24.0:
+            duty["overdue_reported"] = True
+            member = guild.get_member(uid)
+            overdue_incomplete_mentions.append(member.mention if member else f"<@{uid}>")
+
+    for m in guild.members:
+        if m.bot or not has_management_or_high_staff_role(m):
+            continue
+        key = (guild.id, m.id)
+        if key in active_admin_duties or key in no_checkin_reported:
+            continue
+        last_seen = last_seen_times.get(key)
+        if last_seen is None or (now - last_seen).total_seconds() / 3600.0 >= 24.0:
+            no_checkin_reported.add(key)
+            no_checkin_mentions.append(m.mention)
+
+    if not overdue_incomplete_mentions and not no_checkin_mentions:
+        return
+
+    log_ch = await get_or_create_named_text_channel(guild, ADMIN_DUTY_LOG_CHANNEL_NAME, private_for_staff=True)
+    if log_ch is None:
+        return
+
+    sections = []
+    if no_checkin_mentions:
+        sections.append(
+            "**إداريون لم يسجلوا حضور لمدة 24 ساعة:**\n"
+            + " ".join(no_checkin_mentions)
+            + "\nالعضو ما سجل حضور."
+        )
+    if overdue_incomplete_mentions:
+        sections.append(
+            "**إداريون لم يكملوا المهام خلال 24 ساعة من تسجيل الحضور:**\n"
+            + " ".join(overdue_incomplete_mentions)
+            + "\nلم يتم إتمام المهام اليومية (فويس ساعة + شات 10 دقائق)."
+        )
+
+    report_embed = discord.Embed(
+        title="تقرير متابعة الإدارة (24 ساعة)",
+        description="\n\n".join(sections),
+        color=discord.Color.red(),
+        timestamp=now,
+    )
+    try:
+        await log_ch.send(embed=report_embed)
+    except discord.Forbidden:
+        pass
 
 
 def get_current_thursday_info() -> tuple:
@@ -1131,12 +1172,16 @@ async def before_radar_task() -> None:
 
 @tasks.loop(minutes=1)
 async def admin_duty_monitor_task() -> None:
+    now = discord.utils.utcnow()
     for (guild_id, member_id), duty in list(active_admin_duties.items()):
         if duty.get("completed"):
             continue
         guild = bot.get_guild(guild_id)
         if guild is not None:
             await _check_and_complete_admin_duty(guild, member_id)
+
+    for guild in bot.guilds:
+        await _process_overdue_admin_reports(guild, now)
 
 
 @admin_duty_monitor_task.before_loop
@@ -1155,8 +1200,12 @@ async def on_ready() -> None:
     bot.add_view(ZajelPanelView())
     bot.add_view(AdminControlPanelView())
 
+    now = discord.utils.utcnow()
     for g in bot.guilds:
         await _cache_guild_invites(g)
+        for m in g.members:
+            if not m.bot and has_management_or_high_staff_role(m):
+                last_seen_times.setdefault((g.id, m.id), now)
 
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
     if not disappearance_radar_task.is_running():
@@ -1218,6 +1267,7 @@ async def on_message(message: discord.Message) -> None:
 
         chat_msg_counts[(gid, uid)] += 1
         last_seen_times[(gid, uid)] = now
+        no_checkin_reported.discard((gid, uid))
         radar_alerted_members.discard((gid, uid))
 
         if message.content.strip():
@@ -1254,6 +1304,7 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
     if after.channel is not None:
         voice_join_times[key] = (now, is_now_deaf)
         last_seen_times[key] = now
+        no_checkin_reported.discard(key)
         radar_alerted_members.discard(key)
     else:
         voice_join_times.pop(key, None)
@@ -1642,7 +1693,7 @@ async def setup_admin_panel_command(ctx: commands.Context) -> None:
     await get_or_create_named_text_channel(ctx.guild, ADMIN_DUTY_LOG_CHANNEL_NAME, private_for_staff=True)
     banner_file = await build_banner_attachment(ctx.guild)
     embed = discord.Embed(
-        description="مرحبا بك يا اداري sudanship",
+        description="# مرحبا بك يا اداري sudanship",
         color=discord.Color.dark_theme(),
     )
     embed.set_image(url=f"attachment://{banner_file.filename}")
@@ -1917,12 +1968,14 @@ async def extra_top_invites_command(ctx: commands.Context) -> None:
     except Exception:
         pass
     ranked = sorted(totals.items(), key=lambda x: x[1], reverse=True)[:10]
-    rows = []
-    for uid, cnt in ranked:
-        m = ctx.guild.get_member(uid)
-        rows.append((m.display_name if m else f"User {uid}", f"{cnt} دعوة"))
-    card = await build_top10_leaderboard_image(ctx.guild.name, "TOP 10 INVITES", rows, filename="top_invites.png")
-    await ctx.send(file=card)
+    entries = [(uid, f"{cnt} دعوة") for uid, cnt in ranked if cnt > 0]
+    await send_leaderboard_embed_with_banner(
+        ctx=ctx,
+        title="متصدرين الدعوات",
+        subtitle=f"سيرفر {ctx.guild.name}",
+        entries=entries,
+        color=discord.Color.gold(),
+    )
 
 
 @bot.command(name="msg")
@@ -1963,20 +2016,44 @@ async def extra_level_command(ctx: commands.Context, member=None) -> None:
 @bot.command(name="toplevel", aliases=["topchat", "topvoice"])
 @commands.guild_only()
 async def extra_toplevel_command(ctx: commands.Context, period: str = "weekly") -> None:
+    invoked = (ctx.invoked_with or "toplevel").lower()
     mode = period.strip().lower() if period else "weekly"
     if mode not in {"daily", "weekly"}:
         mode = "weekly"
+
     scores = []
     for m in ctx.guild.members:
         if not m.bot:
             st = compute_smart_member_stats(ctx.guild.id, m.id)
-            score = st[8] + st[5] * 5
-            if score > 0:
-                scores.append((m.display_name, f"Chat Lv.{st[7]} | Voice Lv.{st[4]} ({score} XP)", score))
+            if invoked == "topchat":
+                metric = st[8]
+                label = f"لفل الشات: {st[7]} | {st[10]} رسالة ({metric} XP)"
+            elif invoked == "topvoice":
+                metric = st[5]
+                label = f"لفل الفويس: {st[4]} | {st[1]} دقيقة ({metric} XP)"
+            else:
+                metric = st[8] + st[5] * 5
+                label = f"شات Lv.{st[7]} ({st[10]} رسالة) • فويس Lv.{st[4]} ({st[1]} د) — {metric} XP"
+            if metric > 0:
+                scores.append((m.id, label, metric))
+
     scores.sort(key=lambda x: x[2], reverse=True)
-    rows = [(name, label) for name, label, _ in scores[:10]]
-    card = await build_top10_leaderboard_image(ctx.guild.name, f"TOP 10 LEVELS ({mode.upper()})", rows, filename="toplevel.png")
-    await ctx.send(file=card)
+    entries = [(uid, label) for uid, label, _ in scores[:10]]
+
+    if invoked == "topchat":
+        board_title = "متصدرين الشات"
+    elif invoked == "topvoice":
+        board_title = "متصدرين الفويس"
+    else:
+        board_title = f"متصدرين اللفلات ({mode.upper()})"
+
+    await send_leaderboard_embed_with_banner(
+        ctx=ctx,
+        title=board_title,
+        subtitle=f"سيرفر {ctx.guild.name}",
+        entries=entries,
+        color=discord.Color.blurple(),
+    )
 
 
 @bot.command(name="role")
@@ -2350,11 +2427,16 @@ async def extra_top_points_command(ctx: commands.Context) -> None:
         if not m.bot:
             p = get_total_user_points(ctx.guild.id, m.id)
             if p > 0:
-                rows.append((m.display_name, f"{p} نقطة", p))
+                rows.append((m.id, f"{p} نقطة", p))
     rows.sort(key=lambda x: x[2], reverse=True)
-    formatted_rows = [(name, pts_str) for name, pts_str, _ in rows[:10]]
-    card = await build_top10_leaderboard_image(ctx.guild.name, "TOP 10 ACTIVITY & POINTS", formatted_rows, filename="top_points.png")
-    await ctx.send(file=card)
+    entries = [(uid, pts_str) for uid, pts_str, _ in rows[:10]]
+    await send_leaderboard_embed_with_banner(
+        ctx=ctx,
+        title="متصدرين التفاعل والنقاط",
+        subtitle=f"سيرفر {ctx.guild.name}",
+        entries=entries,
+        color=discord.Color.green(),
+    )
 
 
 @bot.command(name="come")
