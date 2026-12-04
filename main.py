@@ -529,7 +529,7 @@ class ZajelSendModal(discord.ui.Modal, title="ارسال رسالة زاجل"):
             timestamp=discord.utils.utcnow(),
         )
         try:
-            await target.send(embed=dm_embed)
+            await target.send(content="وصلك زاجل من عضو 🤍", embed=dm_embed)
             await interaction.response.send_message(f"تم ارسال رسالتك عبر زاجل إلى {target.mention} بنجاح.", ephemeral=True)
         except (discord.Forbidden, discord.HTTPException):
             await interaction.response.send_message("حسابه مغلق خاص ولا يمكن إرسال الرسالة له.", ephemeral=True)
@@ -720,6 +720,7 @@ RESTRICTED_CHAT_GUILDS = set()
 INVITE_CACHE = {}
 active_admin_duties = {}
 no_checkin_reported = set()
+member_promotion_tracker = {}
 
 PALETTE_COLORS = [
     ("أحمر", 0xE74C3C),
@@ -845,6 +846,36 @@ def get_total_user_points(guild_id: int, user_id: int) -> int:
     base_pts = stats[10] * 10 + stats[5] * 2
     bonus_pts = int(extra_points_store.get(f"{guild_id}:{user_id}", 0))
     return max(0, base_pts + bonus_pts)
+
+
+def compute_promotion_progress(guild_id: int, user_id: int) -> dict:
+    pts = get_total_user_points(guild_id, user_id)
+    tier_step = 500
+    promo_rank = (pts // tier_step) + 1
+    next_target = promo_rank * tier_step
+    remaining = max(0, next_target - pts)
+    progress_pct = min(100, int(((pts % tier_step) / tier_step) * 100))
+    return {
+        "points": pts,
+        "promo_rank": promo_rank,
+        "next_target": next_target,
+        "remaining": remaining,
+        "progress_pct": progress_pct,
+    }
+
+
+def track_member_activity_smartly(guild: discord.Guild, member_id: int) -> None:
+    key = (guild.id, member_id)
+    promo = compute_promotion_progress(guild.id, member_id)
+    prev = member_promotion_tracker.get(key)
+    now = discord.utils.utcnow()
+    member_promotion_tracker[key] = {
+        "promo_rank": promo["promo_rank"],
+        "points": promo["points"],
+        "last_update": now,
+    }
+    if prev and promo["promo_rank"] > prev.get("promo_rank", 1):
+        print(f"Promotion milestone reached in guild {guild.id} for user {member_id}: rank {promo['promo_rank']}")
 
 
 def parse_duration_seconds(raw: str):
@@ -1182,6 +1213,9 @@ async def admin_duty_monitor_task() -> None:
 
     for guild in bot.guilds:
         await _process_overdue_admin_reports(guild, now)
+        for m in guild.members:
+            if not m.bot:
+                track_member_activity_smartly(guild, m.id)
 
 
 @admin_duty_monitor_task.before_loop
@@ -1204,8 +1238,10 @@ async def on_ready() -> None:
     for g in bot.guilds:
         await _cache_guild_invites(g)
         for m in g.members:
-            if not m.bot and has_management_or_high_staff_role(m):
-                last_seen_times.setdefault((g.id, m.id), now)
+            if not m.bot:
+                track_member_activity_smartly(g, m.id)
+                if has_management_or_high_staff_role(m):
+                    last_seen_times.setdefault((g.id, m.id), now)
 
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
     if not disappearance_radar_task.is_running():
@@ -1226,6 +1262,7 @@ async def on_member_join(member: discord.Member) -> None:
             prev_u = old_uses.get(inv.code, inv.uses)
             if inv.uses > prev_u and inv.inviter is not None:
                 invite_use_counts[(guild.id, inv.inviter.id)] += inv.uses - prev_u
+                track_member_activity_smartly(guild, inv.inviter.id)
         INVITE_CACHE[guild.id] = {inv.code: inv.uses for inv in new_invites}
     except Exception:
         pass
@@ -1269,6 +1306,7 @@ async def on_message(message: discord.Message) -> None:
         last_seen_times[(gid, uid)] = now
         no_checkin_reported.discard((gid, uid))
         radar_alerted_members.discard((gid, uid))
+        track_member_activity_smartly(message.guild, uid)
 
         if message.content.strip():
             last_message_records[(gid, uid)] = (message.content.strip(), now, message.channel.id)
@@ -1309,6 +1347,8 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
     else:
         voice_join_times.pop(key, None)
         last_seen_times[key] = now
+
+    track_member_activity_smartly(member.guild, member.id)
 
 
 @bot.command(name="فحص")
@@ -1691,13 +1731,11 @@ async def setup_zajel_panel_command(ctx: commands.Context) -> None:
 @is_high_staff_check()
 async def setup_admin_panel_command(ctx: commands.Context) -> None:
     await get_or_create_named_text_channel(ctx.guild, ADMIN_DUTY_LOG_CHANNEL_NAME, private_for_staff=True)
-    banner_file = await build_banner_attachment(ctx.guild)
     embed = discord.Embed(
         description="# مرحبا بك يا اداري sudanship",
         color=discord.Color.dark_theme(),
     )
-    embed.set_image(url=f"attachment://{banner_file.filename}")
-    await ctx.send(embed=embed, file=banner_file, view=AdminControlPanelView())
+    await ctx.send(embed=embed, view=AdminControlPanelView())
 
 
 @bot.command(name="نشر", aliases=["publish", "post"])
@@ -1746,7 +1784,7 @@ async def public_commands_list(ctx: commands.Context) -> None:
             "`-roll [عدد]` — رمي نرد عشوائي\n"
             "`-myinv` — عرض عدد دعواتك\n"
             "`-top-invites` — ترتيب الأعضاء حسب الدعوات\n"
-            "`-level [@عضو]` — عرض مستواك الحالي وبطاقة الرتبة\n"
+            "`-level [@عضو]` — عرض مستواك الحالي والترقيات\n"
             "`-toplevel [daily/weekly]` — عرض متصدرين اللفلات\n"
             "`-نقاطي` — عرض نقاطك الحالية\n"
             "`-توب` — عرض متصدرين التفاعل والنقاط"
@@ -1996,21 +2034,27 @@ async def extra_msg_command(ctx: commands.Context, member: discord.Member = None
 @commands.guild_only()
 async def extra_level_command(ctx: commands.Context, member=None) -> None:
     target = resolve_target_member(ctx, member)
+    track_member_activity_smartly(ctx.guild, target.id)
     stats = compute_smart_member_stats(ctx.guild.id, target.id)
-    card_file = await generate_reference_style_card(
-        member=target,
-        invites_count=stats[0],
-        inpublic_mins=stats[1],
-        deafen_mins=stats[2],
-        undeafen_mins=stats[3],
-        voice_lvl=stats[4],
-        voice_ex=stats[5],
-        voice_pct=stats[6],
-        chat_lvl=stats[7],
-        chat_ex=stats[8],
-        chat_pct=stats[9],
+    promo = compute_promotion_progress(ctx.guild.id, target.id)
+
+    embed = discord.Embed(
+        title=f"مستوى وترقيات {target.display_name}",
+        description=f"العضو: {target.mention}",
+        color=discord.Color.blurple(),
+        timestamp=discord.utils.utcnow(),
     )
-    await ctx.send(content=f"{target.mention}", file=card_file)
+    embed.set_thumbnail(url=target.display_avatar.url)
+    embed.add_field(name="لفل الشات", value=f"**Lv.{stats[7]}** ({stats[10]} رسالة | {stats[8]} XP)", inline=True)
+    embed.add_field(name="لفل الفويس", value=f"**Lv.{stats[4]}** ({stats[1]} دقيقة | {stats[5]} XP)", inline=True)
+    embed.add_field(name="الدعوات", value=f"**{stats[0]}** دعوة", inline=True)
+    embed.add_field(name="نقاط الترقية", value=f"**{promo['points']}** نقطة (رتبة الترقية **#{promo['promo_rank']}**)", inline=True)
+    embed.add_field(
+        name="تقدم الترقية القادمة",
+        value=f"**{promo['progress_pct']}%** — متبقي **{promo['remaining']}** نقطة للوصول إلى **{promo['next_target']}**",
+        inline=False,
+    )
+    await ctx.send(embed=embed)
 
 
 @bot.command(name="toplevel", aliases=["topchat", "topvoice"])
@@ -2024,6 +2068,7 @@ async def extra_toplevel_command(ctx: commands.Context, period: str = "weekly") 
     scores = []
     for m in ctx.guild.members:
         if not m.bot:
+            track_member_activity_smartly(ctx.guild, m.id)
             st = compute_smart_member_stats(ctx.guild.id, m.id)
             if invoked == "topchat":
                 metric = st[8]
@@ -2041,11 +2086,11 @@ async def extra_toplevel_command(ctx: commands.Context, period: str = "weekly") 
     entries = [(uid, label) for uid, label, _ in scores[:10]]
 
     if invoked == "topchat":
-        board_title = "متصدرين الشات"
+        board_title = "متصدرين الشات (أعلى 10)"
     elif invoked == "topvoice":
-        board_title = "متصدرين الفويس"
+        board_title = "متصدرين الفويس (أعلى 10)"
     else:
-        board_title = f"متصدرين اللفلات ({mode.upper()})"
+        board_title = f"متصدرين اللفلات — أعلى 10 ({mode.upper()})"
 
     await send_leaderboard_embed_with_banner(
         ctx=ctx,
@@ -2415,8 +2460,12 @@ async def extra_restart_wec_command(ctx: commands.Context) -> None:
 @bot.command(name="نقاطي")
 @commands.guild_only()
 async def extra_my_points_command(ctx: commands.Context) -> None:
-    pts = get_total_user_points(ctx.guild.id, ctx.author.id)
-    await ctx.send(f"نقاطك الحالية يا {ctx.author.mention}: **{pts}** نقطة")
+    track_member_activity_smartly(ctx.guild, ctx.author.id)
+    promo = compute_promotion_progress(ctx.guild.id, ctx.author.id)
+    await ctx.send(
+        f"نقاطك الحالية يا {ctx.author.mention}: **{promo['points']}** نقطة "
+        f"(رتبة الترقية **#{promo['promo_rank']}** — متبقي **{promo['remaining']}** نقطة للترقية القادمة)"
+    )
 
 
 @bot.command(name="توب")
@@ -2425,14 +2474,15 @@ async def extra_top_points_command(ctx: commands.Context) -> None:
     rows = []
     for m in ctx.guild.members:
         if not m.bot:
-            p = get_total_user_points(ctx.guild.id, m.id)
-            if p > 0:
-                rows.append((m.id, f"{p} نقطة", p))
+            track_member_activity_smartly(ctx.guild, m.id)
+            promo = compute_promotion_progress(ctx.guild.id, m.id)
+            if promo["points"] > 0:
+                rows.append((m.id, f"{promo['points']} نقطة • رتبة ترقية #{promo['promo_rank']}", promo["points"]))
     rows.sort(key=lambda x: x[2], reverse=True)
     entries = [(uid, pts_str) for uid, pts_str, _ in rows[:10]]
     await send_leaderboard_embed_with_banner(
         ctx=ctx,
-        title="متصدرين التفاعل والنقاط",
+        title="متصدرين التفاعل والنقاط (أعلى 10)",
         subtitle=f"سيرفر {ctx.guild.name}",
         entries=entries,
         color=discord.Color.green(),
