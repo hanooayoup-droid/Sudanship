@@ -584,7 +584,7 @@ class AdminControlPanelView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="تسجيل حضور", style=discord.ButtonStyle.secondary, custom_id="sudanship_admin_checkin_btn")
+    @discord.ui.button(label="تسجيل حضور", style=discord.ButtonStyle.secondary, custom_id="sudanship_admin_checkin_btn", row=0)
     async def check_in_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         guild = interaction.guild
         if guild is None or not has_management_or_high_staff_role(interaction.user):
@@ -607,7 +607,7 @@ class AdminControlPanelView(discord.ui.View):
             title="تم تسجيل حضورك — المهام اليومية",
             description=(
                 "مهامك اليومية المطلوبة:\n"
-                "1. تقعد voice ساعة\n"
+                "1. التواجد voice ساعة\n"
                 "2. تحريك chat 10 دقايق\n\n"
                 "البوت يراقب تقدمك تلقائياً، وعند اكتمال المهام سيتم اشعارك وتسجيلها في اللوق."
             ),
@@ -616,21 +616,21 @@ class AdminControlPanelView(discord.ui.View):
         )
         await interaction.response.send_message(embed=tasks_embed, ephemeral=True)
 
-    @discord.ui.button(label="طلب اجازة", style=discord.ButtonStyle.secondary, custom_id="sudanship_admin_leave_btn")
+    @discord.ui.button(label="طلب اجازة", style=discord.ButtonStyle.secondary, custom_id="sudanship_admin_leave_btn", row=0)
     async def leave_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not has_management_or_high_staff_role(interaction.user):
             await interaction.response.send_message("هذه اللوحة مخصصة للاداريين فقط.", ephemeral=True)
             return
         await interaction.response.send_modal(AdminLeaveModal())
 
-    @discord.ui.button(label="شكوي", style=discord.ButtonStyle.secondary, custom_id="sudanship_admin_complaint_btn")
+    @discord.ui.button(label="شكوي", style=discord.ButtonStyle.secondary, custom_id="sudanship_admin_complaint_btn", row=0)
     async def complaint_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not has_management_or_high_staff_role(interaction.user):
             await interaction.response.send_message("هذه اللوحة مخصصة للاداريين فقط.", ephemeral=True)
             return
         await interaction.response.send_modal(AdminComplaintModal())
 
-    @discord.ui.button(label="شرح الإدارة", style=discord.ButtonStyle.secondary, custom_id="sudanship_admin_guide_btn")
+    @discord.ui.button(label="شرح الإدارة", style=discord.ButtonStyle.secondary, custom_id="sudanship_admin_guide_btn", row=1)
     async def guide_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not has_management_or_high_staff_role(interaction.user):
             await interaction.response.send_message("هذه اللوحة مخصصة للاداريين فقط.", ephemeral=True)
@@ -638,7 +638,7 @@ class AdminControlPanelView(discord.ui.View):
         guide_embed = discord.Embed(
             description=(
                 "## دليل وشرح مهام الادارة في sudanship\n\n"
-                "1.تسجيل الحضور:اظغط تسجيل حضور قبل بدء شفتك عشان لحسب البوت مهامك\n"
+                "1.تسجيل الحضور:اظغط تسجيل حضور قبل بدء شفتك لحسب البوت مهامك\n"
                 "2.المهام اليومية:\n"
                 ".*التواجد في الفويس لمدة ساعة\n"
                 ".*تحريك الشات لمدة 10 دقائق\n"
@@ -1731,11 +1731,13 @@ async def setup_zajel_panel_command(ctx: commands.Context) -> None:
 @is_high_staff_check()
 async def setup_admin_panel_command(ctx: commands.Context) -> None:
     await get_or_create_named_text_channel(ctx.guild, ADMIN_DUTY_LOG_CHANNEL_NAME, private_for_staff=True)
+    banner_file = await build_banner_attachment(ctx.guild)
     embed = discord.Embed(
-        description="# مرحبا بك يا اداري sudanship",
+        description="## مرحبا بك يا اداري sudanship",
         color=discord.Color.dark_theme(),
     )
-    await ctx.send(embed=embed, view=AdminControlPanelView())
+    embed.set_image(url=f"attachment://{banner_file.filename}")
+    await ctx.send(embed=embed, file=banner_file, view=AdminControlPanelView())
 
 
 @bot.command(name="نشر", aliases=["publish", "post"])
