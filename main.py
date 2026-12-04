@@ -373,17 +373,25 @@ def _sync_management_roster_and_records(guild: discord.Guild) -> list:
     return current_mgmt
 
 
-async def _send_management_movement_log(guild: discord.Guild, member: discord.Member, movement_text: str) -> None:
+async def _send_management_movement_log(
+    guild: discord.Guild,
+    member: discord.Member,
+    movement_text: str,
+    color: discord.Color = discord.Color.blurple(),
+) -> None:
     if not has_management_role(member):
         return
     log_ch = get_manual_log_channel(guild, 3)
     if log_ch is None:
         return
+    embed = discord.Embed(
+        description=movement_text,
+        color=color,
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_author(name=member.display_name, icon_url=member.display_avatar.url)
     try:
-        await log_ch.send(
-            content=movement_text,
-            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
-        )
+        await log_ch.send(embed=embed)
     except discord.Forbidden:
         pass
 
@@ -1965,6 +1973,7 @@ async def on_reaction_add(reaction: discord.Reaction, user: discord.abc.User) ->
             msg.guild,
             user,
             f"عمل {user.mention} رياكت ({reaction.emoji}) في {ch_mention}",
+            color=discord.Color.blurple(),
         )
 
 
@@ -2018,8 +2027,9 @@ async def on_message(message: discord.Message) -> None:
                 "ticket" in ch_name_lower
                 or "تكت" in ch_name_lower
                 or "تذكرة" in ch_name_lower
-                or "claim" in message.content.lower()
+                or bool(re.search(r"\b(claim|claimed)\b", message.content.lower()))
                 or "استلام" in message.content
+                or "تم الاستلام" in message.content
             )
             if isinstance(message.author, discord.Member) and has_management_role(message.author):
                 _mark_mgmt_activity_in_record(gid, uid, "messages", amount=1)
@@ -2035,7 +2045,8 @@ async def on_message(message: discord.Message) -> None:
                     await _send_management_movement_log(
                         message.guild,
                         message.author,
-                        f"استلم {message.author.mention} ticket في {message.channel.mention}",
+                        f"استلم {message.author.mention} تكت في {message.channel.mention}",
+                        color=discord.Color.gold(),
                     )
 
         last_seen_times[(gid, uid)] = now
@@ -2084,6 +2095,7 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
                 member.guild,
                 member,
                 f"خرج {member.mention} من voice ({before.channel.mention}) بعد تواجد {mins_spent} دقيقة",
+                color=discord.Color.orange(),
             )
 
         if after.channel is not None and before.channel != after.channel:
@@ -2093,6 +2105,7 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
                 member.guild,
                 member,
                 f"انضم {member.mention} الي voice ({after.channel.mention})",
+                color=discord.Color.green(),
             )
 
     if after.channel is not None:
@@ -2435,12 +2448,14 @@ async def staff_monitoring_command(ctx: commands.Context, member: discord.Member
         week_v_joins = int(rec.get("voice_joins", 0))
         week_reacts = int(rec.get("reactions", 0))
         week_msgs = int(rec.get("messages", 0))
+        week_tickets = int(rec.get("ticket_claims", 0))
         week_srv_mins = int(rec.get("server_minutes", 0)) + live_extra_mins
 
         today_v_mins = int(today_rec.get("voice_minutes", 0)) + live_extra_mins
         today_v_joins = int(today_rec.get("voice_joins", 0))
         today_reacts = int(today_rec.get("reactions", 0))
         today_msgs = int(today_rec.get("messages", 0))
+        today_tickets = int(today_rec.get("ticket_claims", 0))
         today_srv_mins = int(today_rec.get("server_minutes", 0)) + live_extra_mins
 
         tz = get_guild_timezone(guild.id)
@@ -2477,7 +2492,7 @@ async def staff_monitoring_command(ctx: commands.Context, member: discord.Member
             name="إحصائيات اليوم",
             value=(
                 f"• دخول الفويس: `{today_v_joins}` مرة (`{today_v_mins}` د)\n"
-                f"• الرياكتات: `{today_reacts}`\n"
+                f"• الرياكتات: `{today_reacts}` | التكتات: `{today_tickets}`\n"
                 f"• الرسائل: `{today_msgs}` | تواجد: `{today_srv_mins}` د"
             ),
             inline=True,
@@ -2486,7 +2501,7 @@ async def staff_monitoring_command(ctx: commands.Context, member: discord.Member
             name="إحصائيات الأسبوع",
             value=(
                 f"• دخول الفويس: `{week_v_joins}` مرة (`{week_v_mins}` د)\n"
-                f"• الرياكتات: `{week_reacts}`\n"
+                f"• الرياكتات: `{week_reacts}` | التكتات: `{week_tickets}`\n"
                 f"• الرسائل: `{week_msgs}` | تواجد: `{week_srv_mins}` د"
             ),
             inline=True,
@@ -2500,25 +2515,46 @@ async def staff_monitoring_command(ctx: commands.Context, member: discord.Member
         return
 
     blocks = []
-    for m in current_mgmt[:12]:
+    for m in current_mgmt:
         rec = get_weekly_mgmt_record(guild.id, m.id)
         today_rec = rec.get("today", _empty_day_record())
         att_mark = "`.ح`" if _is_mgmt_present_today(guild, m.id) else "`.غ`"
         pts = get_total_user_points(guild.id, m.id)
         blocks.append(
             f"**{m.mention}** | الحالة اليوم: {att_mark} | النقاط: `{pts}`\n"
-            f"• اليوم: فويس `{today_rec.get('voice_joins', 0)}` دخول (`{today_rec.get('voice_minutes', 0)}` د) • رياكت `{today_rec.get('reactions', 0)}` • رسائل `{today_rec.get('messages', 0)}`\n"
-            f"• الأسبوع: فويس `{rec.get('voice_joins', 0)}` دخول (`{rec.get('voice_minutes', 0)}` د) • رياكت `{rec.get('reactions', 0)}` • رسائل `{rec.get('messages', 0)}`"
+            f"• اليوم: فويس `{today_rec.get('voice_joins', 0)}` دخول (`{today_rec.get('voice_minutes', 0)}` د) • رياكت `{today_rec.get('reactions', 0)}` • تكت `{today_rec.get('ticket_claims', 0)}` • رسائل `{today_rec.get('messages', 0)}`\n"
+            f"• الأسبوع: فويس `{rec.get('voice_joins', 0)}` دخول (`{rec.get('voice_minutes', 0)}` د) • رياكت `{rec.get('reactions', 0)}` • تكت `{rec.get('ticket_claims', 0)}` • رسائل `{rec.get('messages', 0)}`"
         )
 
-    embed = discord.Embed(
-        title=f"تقرير رقابة الإدارة الأسبوعي (يبدأ السبت {week_key})",
-        description="\n\n━━━━━━━━━━━━━━━\n\n".join(blocks),
-        color=discord.Color.blurple(),
-        timestamp=discord.utils.utcnow(),
-    )
-    embed.set_footer(text="يتصفر كل يوم سبت ويُحدث كل 10 دقائق")
-    await ctx.send(embed=embed)
+    chunks = []
+    cur_chunk = []
+    cur_len = 0
+    for blk in blocks:
+        sep_len = 27 if cur_chunk else 0
+        if cur_len + len(blk) + sep_len > 3600:
+            chunks.append("\n\n━━━━━━━━━━━━━━━\n\n".join(cur_chunk))
+            cur_chunk = [blk]
+            cur_len = len(blk)
+        else:
+            cur_chunk.append(blk)
+            cur_len += len(blk) + sep_len
+    if cur_chunk:
+        chunks.append("\n\n━━━━━━━━━━━━━━━\n\n".join(cur_chunk))
+
+    for part_idx, chunk_txt in enumerate(chunks, start=1):
+        title_txt = (
+            f"تقرير رقابة الإدارة الأسبوعي — العدد ({len(current_mgmt)}) — أسبوع السبت {week_key}"
+            if len(chunks) == 1
+            else f"تقرير رقابة الإدارة الأسبوعي ({part_idx}/{len(chunks)}) — العدد ({len(current_mgmt)})"
+        )
+        embed = discord.Embed(
+            title=title_txt,
+            description=chunk_txt,
+            color=discord.Color.blurple(),
+            timestamp=discord.utils.utcnow(),
+        )
+        embed.set_footer(text="يتصفر كل يوم سبت ويُحدث كل 10 دقائق")
+        await ctx.send(embed=embed)
 
 
 @bot.command(name="لسته", aliases=["قائمة_الادارة", "staff_list"])
@@ -2543,17 +2579,38 @@ async def management_roster_list_command(ctx: commands.Context) -> None:
             f"**{idx}. {m.mention}** (`{m.display_name}`)\n"
             f"• الحالة اليوم: {att_mark} | النقاط: **`{pts}`**\n"
             f"• دخول الفويس: اليوم `{today_rec.get('voice_joins', 0)}` (`{today_rec.get('voice_minutes', 0)}` د) | الأسبوع `{rec.get('voice_joins', 0)}` (`{rec.get('voice_minutes', 0)}` د)\n"
-            f"• الرياكتات: اليوم `{today_rec.get('reactions', 0)}` | الأسبوع `{rec.get('reactions', 0)}`"
+            f"• الرياكتات: اليوم `{today_rec.get('reactions', 0)}` | الأسبوع `{rec.get('reactions', 0)}` • التكتات: الأسبوع `{rec.get('ticket_claims', 0)}`"
         )
 
-    embed = discord.Embed(
-        title=f"لستة أعضاء الإدارة ({MANAGEMENT_ROLE_NAME}) — أسبوع السبت {week_key}",
-        description="\n\n━━━━━━━━━━━━━━━━━━━━\n\n".join(sections[:15]),
-        color=discord.Color.gold(),
-        timestamp=discord.utils.utcnow(),
-    )
-    embed.set_footer(text="تحديث تلقائي كل 10 دقائق والتصفير الأسبوعي يوم السبت")
-    await ctx.send(embed=embed)
+    chunks = []
+    cur_chunk = []
+    cur_len = 0
+    for sec in sections:
+        sep_len = 32 if cur_chunk else 0
+        if cur_len + len(sec) + sep_len > 3600:
+            chunks.append("\n\n━━━━━━━━━━━━━━━━━━━━\n\n".join(cur_chunk))
+            cur_chunk = [sec]
+            cur_len = len(sec)
+        else:
+            cur_chunk.append(sec)
+            cur_len += len(sec) + sep_len
+    if cur_chunk:
+        chunks.append("\n\n━━━━━━━━━━━━━━━━━━━━\n\n".join(cur_chunk))
+
+    for part_idx, chunk_txt in enumerate(chunks, start=1):
+        title_txt = (
+            f"لستة أعضاء الإدارة ({MANAGEMENT_ROLE_NAME}) — العدد ({len(mgmt_members)}) — السبت {week_key}"
+            if len(chunks) == 1
+            else f"لستة أعضاء الإدارة ({part_idx}/{len(chunks)}) — العدد ({len(mgmt_members)})"
+        )
+        embed = discord.Embed(
+            title=title_txt,
+            description=chunk_txt,
+            color=discord.Color.gold(),
+            timestamp=discord.utils.utcnow(),
+        )
+        embed.set_footer(text="تحديث تلقائي كل 10 دقائق والتصفير الأسبوعي يوم السبت")
+        await ctx.send(embed=embed)
 
 
 @bot.command(name="فحص")
