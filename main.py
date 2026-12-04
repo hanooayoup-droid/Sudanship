@@ -604,11 +604,7 @@ class ZajelReplyModal(discord.ui.Modal, title="الرد عبر زاجل"):
             )
 
         direct_reply_embed = discord.Embed(
-            title=f"تم الرد على {self.kind_label} الخاص بك",
-            description=(
-                f"العضو {interaction.user.mention} رد على {self.kind_label} الذي أرسلته له:\n\n"
-                f"## {clean_reply}"
-            ),
+            description=f"## {clean_reply}",
             color=discord.Color.dark_theme(),
             timestamp=discord.utils.utcnow(),
         )
@@ -618,48 +614,24 @@ class ZajelReplyModal(discord.ui.Modal, title="الرد عبر زاجل"):
             await original_sender.send(
                 content=f"وصلك رد على {self.kind_label} 🤍",
                 embed=direct_reply_embed,
+                view=ZajelIncomingMessageView(
+                    guild_id=guild.id,
+                    original_sender_id=interaction.user.id,
+                    kind_label=self.kind_label,
+                ),
             )
             sent_directly = True
         except (discord.Forbidden, discord.HTTPException):
             sent_directly = False
 
-        if not sent_directly:
-            panel_channel = None
-            for (gid, uid), ch_id in zajel_panel_channels.items():
-                if gid == guild.id and uid == original_sender.id:
-                    ch = guild.get_channel(ch_id)
-                    if isinstance(ch, discord.TextChannel):
-                        panel_channel = ch
-                        break
-            if panel_channel is None:
-                for ch in guild.text_channels:
-                    if "زاجل" in ch.name or "zajel" in ch.name.lower():
-                        panel_channel = ch
-                        break
-            if panel_channel is not None:
-                try:
-                    webhook = next((wh for wh in await panel_channel.webhooks() if wh.user == bot.user), None)
-                    if webhook is None:
-                        webhook = await panel_channel.create_webhook(name="Sudanship Zajel Direct")
-                    await webhook.send(
-                        content=f"{original_sender.mention} تم الرد على {self.kind_label}",
-                        embed=direct_reply_embed,
-                        username=bot.user.name if bot.user else "Zajel",
-                        avatar_url=bot.user.display_avatar.url if bot.user else None,
-                        ephemeral=True,
-                    )
-                    sent_directly = True
-                except Exception:
-                    pass
-
         if sent_directly:
             await interaction.response.send_message(
-                f"تم إرسال ردك مباشرة إلى {original_sender.mention} بنجاح.",
+                "تم إرسال ردك بنجاح.",
                 ephemeral=True,
             )
         else:
             await interaction.response.send_message(
-                f"تم تسجيل ردك في اللوق، لكن خاص {original_sender.mention} مغلق حالياً.",
+                "تعذر إرسال الرد لأن خاص العضو مغلق حالياً.",
                 ephemeral=True,
             )
 
@@ -746,7 +718,7 @@ class ZajelSendModal(discord.ui.Modal):
                     body_text=user_msg,
                 )
             await interaction.response.send_message(
-                f"تم ارسال {self.kind_label} إلى {target.mention} بنجاح.",
+                f"تم ارسال {self.kind_label} بنجاح.",
                 ephemeral=True,
             )
         except (discord.Forbidden, discord.HTTPException):
@@ -1122,7 +1094,6 @@ def get_friday_week_key(guild_id: int, now_utc: datetime.datetime = None) -> str
     now = now_utc or discord.utils.utcnow()
     tz = get_guild_timezone(guild_id)
     local_dt = now.astimezone(tz)
-    # Friday is weekday() == 4; compute the Friday that started the current week cycle
     days_since_friday = (local_dt.weekday() - 4) % 7
     friday_date = (local_dt - datetime.timedelta(days=days_since_friday)).date()
     return friday_date.isoformat()
