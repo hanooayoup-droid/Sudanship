@@ -32,6 +32,7 @@ REMINDERS_FILE = "reminders_data.json"
 ADMIN_DUTY_LOG_CHANNEL_NAME = "لوق-الادارة"
 ADMIN_REQUESTS_CHANNEL_NAME = "طلبات-الادارة"
 ZAJEL_CONFESSION_LOG_CHANNEL_NAME = "لوق-زاجل-اعتراف"
+SERVER_REPORT_LOG_CHANNEL_NAME = "لوق-التقرير"
 DEFAULT_TIMEZONE = "Africa/Khartoum"
 
 
@@ -487,27 +488,36 @@ async def _log_zajel_or_confession(
         pass
 
 
-class DeleteZajelReplyView(discord.ui.View):
-    def __init__(self, owner_id: int):
-        super().__init__(timeout=None)
-        self.owner_id = owner_id
-
-    @discord.ui.button(label="حذف الرد", style=discord.ButtonStyle.secondary, custom_id="sudanship_delete_zajel_reply_btn")
-    async def delete_reply_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        if interaction.user.id != self.owner_id:
-            await interaction.response.send_message("هذا الزر مخصص لصاحب الرسالة الأصلية فقط.", ephemeral=True)
-            return
-        try:
-            await interaction.message.delete()
-        except discord.HTTPException:
-            await interaction.response.send_message("تعذر حذف الرسالة.", ephemeral=True)
+async def _log_zajel_reply(
+    guild: discord.Guild,
+    kind_label: str,
+    replier: discord.Member,
+    original_sender: discord.Member,
+    reply_text: str,
+) -> None:
+    log_ch = await get_or_create_named_text_channel(guild, ZAJEL_CONFESSION_LOG_CHANNEL_NAME, private_for_staff=True)
+    if log_ch is None:
+        return
+    clean_reply = _format_clean_body(reply_text)
+    embed = discord.Embed(
+        title=f"لوق رد على {kind_label}",
+        description=f"{replier.mention} رد على {original_sender.mention} في {kind_label}\n\n## {clean_reply}",
+        color=discord.Color.green(),
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.add_field(name="العضو الذي رد", value=f"{replier.mention} (`{replier.id}`)", inline=True)
+    embed.add_field(name="العضو المرسل الأصلي", value=f"{original_sender.mention} (`{original_sender.id}`)", inline=True)
+    try:
+        await log_ch.send(embed=embed)
+    except discord.Forbidden:
+        pass
 
 
 class ZajelReplyModal(discord.ui.Modal, title="الرد عبر زاجل"):
     reply_input = discord.ui.TextInput(
         label="اكتب ردك",
         style=discord.TextStyle.paragraph,
-        placeholder="اكتب ردك هنا ليظهر لصاحب الرسالة في لوحة زاجل...",
+        placeholder="اكتب ردك هنا...",
         required=True,
         max_length=1500,
     )
@@ -546,6 +556,10 @@ class ZajelReplyModal(discord.ui.Modal, title="الرد عبر زاجل"):
             await interaction.response.send_message("لم يعد العضو المرسل موجوداً في السيرفر.", ephemeral=True)
             return
 
+        replier_member = guild.get_member(interaction.user.id)
+        if replier_member is None and isinstance(interaction.user, discord.Member):
+            replier_member = interaction.user
+
         panel_channel = None
         for (gid, uid), ch_id in zajel_panel_channels.items():
             if gid == guild.id and uid == original_sender.id:
@@ -568,27 +582,56 @@ class ZajelReplyModal(discord.ui.Modal, title="الرد عبر زاجل"):
             return
 
         clean_reply = _format_clean_body(reply_text)
-        reply_embed = discord.Embed(
-            title=f"رد على {self.kind_label}",
+        pending_zajel_replies[(guild.id, original_sender.id)] = {
+            "kind_label": self.kind_label,
+            "replier_id": interaction.user.id,
+            "reply_text": clean_reply,
+            "timestamp": discord.utils.utcnow(),
+        }
+
+        if replier_member is not None:
+            await _log_zajel_reply(
+                guild=guild,
+                kind_label=self.kind_label,
+                replier=replier_member,
+                original_sender=original_sender,
+                reply_text=clean_reply,
+            )
+
+        notif_embed = discord.Embed(
+            title=f"تم الرد على {self.kind_label}",
             description=(
-                f"العضو الذي ارسلت له {self.kind_label} رد عليك\n"
-                f"المرسل الأصلي: {original_sender.mention}\n"
-                f"العضو الذي رد: {interaction.user.mention}\n\n"
+                f"تم الرد على {self.kind_label} الخاص بك بواسطة {interaction.user.mention}\n"
+                f"المرسل الأصلي: {original_sender.mention}\n\n"
                 f"## {clean_reply}"
             ),
             color=discord.Color.dark_theme(),
             timestamp=discord.utils.utcnow(),
         )
 
+        sent_ephemeral_notice = False
         try:
-            await panel_channel.send(
-                content=original_sender.mention,
-                embed=reply_embed,
-                view=DeleteZajelReplyView(owner_id=original_sender.id),
+            webhook = next((wh for wh in await panel_channel.webhooks() if wh.user == bot.user), None)
+            if webhook is None:
+                webhook = await panel_channel.create_webhook(name="Sudanship Zajel Ephemeral")
+            await webhook.send(
+                content=f"تم الرد على {self.kind_label}",
+                embed=notif_embed,
+                username=bot.user.name if bot.user else "Zajel",
+                avatar_url=bot.user.display_avatar.url if bot.user else None,
+                ephemeral=True,
             )
-            await interaction.response.send_message("تم إرسال ردك إلى لوحة زاجل بنجاح.", ephemeral=True)
-        except discord.Forbidden:
-            await interaction.response.send_message("ليس لدى البوت صلاحية الإرسال في قناة لوحة زاجل.", ephemeral=True)
+            sent_ephemeral_notice = True
+        except Exception:
+            sent_ephemeral_notice = False
+
+        if sent_ephemeral_notice:
+            await interaction.response.send_message("تم إرسال ردك بنجاح.", ephemeral=True)
+        else:
+            await interaction.response.send_message(
+                f"تم إرسال ردك؛ وعند دخول {original_sender.mention} إلى لوحة زاجل سيصله إشعار الرد بشكل خاص.",
+                ephemeral=True,
+            )
 
 
 class ZajelIncomingMessageView(discord.ui.View):
@@ -638,6 +681,23 @@ class ZajelSendModal(discord.ui.Modal):
         if interaction.channel is not None:
             zajel_panel_channels[(guild.id, interaction.user.id)] = interaction.channel.id
 
+        pending_key = (guild.id, interaction.user.id)
+        if pending_key in pending_zajel_replies:
+            pending_info = pending_zajel_replies.pop(pending_key)
+            p_embed = discord.Embed(
+                title=f"تم الرد على {pending_info['kind_label']}",
+                description=(
+                    f"العضو الذي ارسلت له {pending_info['kind_label']} رد عليك\n"
+                    f"المرسل الأصلي: {interaction.user.mention}\n"
+                    f"العضو الذي رد: <@{pending_info['replier_id']}>\n\n"
+                    f"## {pending_info['reply_text']}"
+                ),
+                color=discord.Color.dark_theme(),
+                timestamp=pending_info["timestamp"],
+            )
+            await interaction.response.send_message(embed=p_embed, ephemeral=True)
+            return
+
         target = await _find_member_smart(guild, self.recipient_input.value)
         if target is None or target.bot:
             await interaction.response.send_message("لم يتم العثور على العضو المحدد في السيرفر.", ephemeral=True)
@@ -686,6 +746,21 @@ class ZajelPanelView(discord.ui.View):
 
     @discord.ui.button(label="ارسال زاجل", style=discord.ButtonStyle.secondary, custom_id="sudanship_zajel_send_btn")
     async def open_zajel_modal(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.guild is not None and (interaction.guild.id, interaction.user.id) in pending_zajel_replies:
+            pending_info = pending_zajel_replies.pop((interaction.guild.id, interaction.user.id))
+            p_embed = discord.Embed(
+                title=f"تم الرد على {pending_info['kind_label']}",
+                description=(
+                    f"العضو الذي ارسلت له {pending_info['kind_label']} رد عليك\n"
+                    f"المرسل الأصلي: {interaction.user.mention}\n"
+                    f"العضو الذي رد: <@{pending_info['replier_id']}>\n\n"
+                    f"## {pending_info['reply_text']}"
+                ),
+                color=discord.Color.dark_theme(),
+                timestamp=pending_info["timestamp"],
+            )
+            await interaction.response.send_message(embed=p_embed, ephemeral=True)
+            return
         await interaction.response.send_modal(ZajelSendModal(kind_label="زاجل", prompt_prefix="وصلك زاجل من عضو 🤍"))
 
     @discord.ui.button(label="ارسال اعتراف", style=discord.ButtonStyle.secondary, custom_id="sudanship_confession_send_btn")
@@ -983,6 +1058,7 @@ active_admin_duties = {}
 no_checkin_reported = set()
 member_promotion_tracker = {}
 zajel_panel_channels = {}
+pending_zajel_replies = {}
 
 staff_voice_joins = defaultdict(int)
 staff_reaction_counts = defaultdict(int)
@@ -1841,7 +1917,7 @@ async def server_report_command(ctx: commands.Context) -> None:
     active_vc_users = sum(1 for vc in guild.voice_channels for m in vc.members if not m.bot)
 
     embed = discord.Embed(
-        title=f"تقرير نشاط السيرفر الذكي — {guild.name}",
+        title=f"تقرير نشاط السيرفر الأسبوعي — {guild.name}",
         description=comparison_txt,
         color=discord.Color.teal(),
         timestamp=now,
@@ -1853,6 +1929,13 @@ async def server_report_command(ctx: commands.Context) -> None:
     embed.add_field(name="القنوات الأكثر نشاطاً", value=top_ch_txt, inline=False)
 
     await ctx.send(embed=embed)
+
+    report_log_ch = await get_or_create_named_text_channel(guild, SERVER_REPORT_LOG_CHANNEL_NAME, private_for_staff=True)
+    if report_log_ch is not None:
+        try:
+            await report_log_ch.send(embed=embed)
+        except discord.Forbidden:
+            pass
 
 
 @bot.command(name="رقابة_ادارية", aliases=["رقابة", "نشاط_اداري", "مراقبة_الادارة"])
