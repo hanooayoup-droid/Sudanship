@@ -5,8 +5,10 @@ import json
 import math
 import os
 import random
+import re
 import urllib.request
 from collections import defaultdict, deque
+from zoneinfo import ZoneInfo
 
 import discord
 from discord.ext import commands, tasks
@@ -25,8 +27,12 @@ WARNINGS_CHANNEL_NAME = "تحذيرات"
 WARNINGS_DATA_FILE = "warnings_data.json"
 WELCOME_CONFIG_FILE = "welcome_config.json"
 EXTRA_POINTS_FILE = "extra_points.json"
+ACTIVITY_HISTORY_FILE = "server_activity_history.json"
+REMINDERS_FILE = "reminders_data.json"
 ADMIN_DUTY_LOG_CHANNEL_NAME = "لوق-الادارة"
 ADMIN_REQUESTS_CHANNEL_NAME = "طلبات-الادارة"
+ZAJEL_CONFESSION_LOG_CHANNEL_NAME = "لوق-زاجل-اعتراف"
+DEFAULT_TIMEZONE = "Africa/Khartoum"
 
 
 def load_json_dict(path: str, default: dict) -> dict:
@@ -101,6 +107,27 @@ def load_extra_points() -> dict:
 
 def save_extra_points(data: dict) -> None:
     save_json_dict(EXTRA_POINTS_FILE, data)
+
+
+def load_activity_history() -> dict:
+    raw = load_json_dict(ACTIVITY_HISTORY_FILE, {})
+    raw.setdefault("weeks", {})
+    raw.setdefault("guild_timezones", {})
+    return raw
+
+
+def save_activity_history(data: dict) -> None:
+    save_json_dict(ACTIVITY_HISTORY_FILE, data)
+
+
+def load_reminders_data() -> dict:
+    raw = load_json_dict(REMINDERS_FILE, {})
+    raw.setdefault("items", [])
+    return raw
+
+
+def save_reminders_data(data: dict) -> None:
+    save_json_dict(REMINDERS_FILE, data)
 
 
 def has_high_staff_role(member: discord.abc.User) -> bool:
@@ -380,6 +407,292 @@ async def send_leaderboard_embed_with_banner(
     await ctx.send(embed=embed, file=banner_file)
 
 
+def _format_clean_body(raw_msg: str) -> str:
+    formatted_lines = [line.strip() for line in raw_msg.splitlines() if line.strip()]
+    return "\n\n".join(formatted_lines) if formatted_lines else raw_msg.strip()
+
+
+async def _find_member_smart(guild: discord.Guild, query: str):
+    q = (query or "").strip()
+    if not q:
+        return None
+
+    if not guild.chunked:
+        try:
+            await guild.chunk(cache=True)
+        except Exception:
+            pass
+
+    cleaned = q.strip("<@!>").strip()
+    if cleaned.isdigit():
+        m = guild.get_member(int(cleaned))
+        if m is not None:
+            return m
+        try:
+            m = await guild.fetch_member(int(cleaned))
+            if m is not None:
+                return m
+        except Exception:
+            pass
+
+    lower_q = q.lower().lstrip("@")
+    for m in guild.members:
+        if (
+            m.name.lower() == lower_q
+            or m.display_name.lower() == lower_q
+            or (getattr(m, "global_name", None) and m.global_name.lower() == lower_q)
+        ):
+            return m
+
+    for m in guild.members:
+        if (
+            lower_q in m.name.lower()
+            or lower_q in m.display_name.lower()
+            or (getattr(m, "global_name", None) and lower_q in m.global_name.lower())
+        ):
+            return m
+
+    try:
+        found = await guild.query_members(query=lower_q, limit=5)
+        if found:
+            return found[0]
+    except Exception:
+        pass
+
+    return None
+
+
+async def _log_zajel_or_confession(
+    guild: discord.Guild,
+    kind_label: str,
+    sender: discord.Member,
+    recipient: discord.Member,
+    body_text: str,
+) -> None:
+    log_ch = await get_or_create_named_text_channel(guild, ZAJEL_CONFESSION_LOG_CHANNEL_NAME, private_for_staff=True)
+    if log_ch is None:
+        return
+    clean_body = _format_clean_body(body_text)
+    embed = discord.Embed(
+        title=f"لوق {kind_label} جديد",
+        description=f"## {clean_body}",
+        color=discord.Color.blurple() if kind_label == "زاجل" else discord.Color.purple(),
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.add_field(name="المرسل", value=f"{sender.mention} (`{sender.id}`)", inline=True)
+    embed.add_field(name="المستلم", value=f"{recipient.mention} (`{recipient.id}`)", inline=True)
+    try:
+        await log_ch.send(embed=embed)
+    except discord.Forbidden:
+        pass
+
+
+class DeleteZajelReplyView(discord.ui.View):
+    def __init__(self, owner_id: int):
+        super().__init__(timeout=None)
+        self.owner_id = owner_id
+
+    @discord.ui.button(label="حذف الرد", style=discord.ButtonStyle.secondary, custom_id="sudanship_delete_zajel_reply_btn")
+    async def delete_reply_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("هذا الزر مخصص لصاحب الرسالة الأصلية فقط.", ephemeral=True)
+            return
+        try:
+            await interaction.message.delete()
+        except discord.HTTPException:
+            await interaction.response.send_message("تعذر حذف الرسالة.", ephemeral=True)
+
+
+class ZajelReplyModal(discord.ui.Modal, title="الرد عبر زاجل"):
+    reply_input = discord.ui.TextInput(
+        label="اكتب ردك",
+        style=discord.TextStyle.paragraph,
+        placeholder="اكتب ردك هنا ليظهر لصاحب الرسالة في لوحة زاجل...",
+        required=True,
+        max_length=1500,
+    )
+
+    def __init__(self, guild_id: int, original_sender_id: int, kind_label: str):
+        super().__init__()
+        self.guild_id = guild_id
+        self.original_sender_id = original_sender_id
+        self.kind_label = kind_label
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        reply_text = self.reply_input.value.strip()
+        if not reply_text:
+            await interaction.response.send_message("نص الرد فارغ.", ephemeral=True)
+            return
+
+        guild = bot.get_guild(self.guild_id)
+        if guild is None:
+            for g in bot.guilds:
+                if g.get_member(self.original_sender_id) or g.get_member(interaction.user.id):
+                    guild = g
+                    break
+
+        if guild is None:
+            await interaction.response.send_message("تعذر العثور على السيرفر لإرسال الرد.", ephemeral=True)
+            return
+
+        original_sender = guild.get_member(self.original_sender_id)
+        if original_sender is None:
+            try:
+                original_sender = await guild.fetch_member(self.original_sender_id)
+            except Exception:
+                original_sender = None
+
+        if original_sender is None:
+            await interaction.response.send_message("لم يعد العضو المرسل موجوداً في السيرفر.", ephemeral=True)
+            return
+
+        panel_channel = None
+        for (gid, uid), ch_id in zajel_panel_channels.items():
+            if gid == guild.id and uid == original_sender.id:
+                ch = guild.get_channel(ch_id)
+                if isinstance(ch, discord.TextChannel):
+                    panel_channel = ch
+                    break
+
+        if panel_channel is None:
+            for ch in guild.text_channels:
+                if "زاجل" in ch.name or "zajel" in ch.name.lower():
+                    panel_channel = ch
+                    break
+
+        if panel_channel is None:
+            panel_channel = guild.system_channel or next((c for c in guild.text_channels if c.permissions_for(guild.me).send_messages), None)
+
+        if panel_channel is None:
+            await interaction.response.send_message("تعذر العثور على قناة لوحة زاجل في السيرفر.", ephemeral=True)
+            return
+
+        clean_reply = _format_clean_body(reply_text)
+        reply_embed = discord.Embed(
+            title=f"رد على {self.kind_label}",
+            description=(
+                f"العضو الذي ارسلت له {self.kind_label} رد عليك\n"
+                f"المرسل الأصلي: {original_sender.mention}\n"
+                f"العضو الذي رد: {interaction.user.mention}\n\n"
+                f"## {clean_reply}"
+            ),
+            color=discord.Color.dark_theme(),
+            timestamp=discord.utils.utcnow(),
+        )
+
+        try:
+            await panel_channel.send(
+                content=original_sender.mention,
+                embed=reply_embed,
+                view=DeleteZajelReplyView(owner_id=original_sender.id),
+            )
+            await interaction.response.send_message("تم إرسال ردك إلى لوحة زاجل بنجاح.", ephemeral=True)
+        except discord.Forbidden:
+            await interaction.response.send_message("ليس لدى البوت صلاحية الإرسال في قناة لوحة زاجل.", ephemeral=True)
+
+
+class ZajelIncomingMessageView(discord.ui.View):
+    def __init__(self, guild_id: int, original_sender_id: int, kind_label: str):
+        super().__init__(timeout=None)
+        self.guild_id = guild_id
+        self.original_sender_id = original_sender_id
+        self.kind_label = kind_label
+
+    @discord.ui.button(label="رد", style=discord.ButtonStyle.secondary, custom_id="sudanship_zajel_reply_btn")
+    async def reply_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(
+            ZajelReplyModal(
+                guild_id=self.guild_id,
+                original_sender_id=self.original_sender_id,
+                kind_label=self.kind_label,
+            )
+        )
+
+
+class ZajelSendModal(discord.ui.Modal):
+    recipient_input = discord.ui.TextInput(
+        label="المستلم (منشن أو ID أو اسم أو يوزر)",
+        placeholder="مثال: @username أو 123456789012345678 أو الاسم",
+        required=True,
+        max_length=100,
+    )
+    message_input = discord.ui.TextInput(
+        label="رسالتك",
+        style=discord.TextStyle.paragraph,
+        placeholder="اكتب رسالتك هنا...",
+        required=True,
+        max_length=1500,
+    )
+
+    def __init__(self, kind_label: str = "زاجل", prompt_prefix: str = "وصلك زاجل من عضو 🤍"):
+        super().__init__(title=f"ارسال {kind_label}")
+        self.kind_label = kind_label
+        self.prompt_prefix = prompt_prefix
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await interaction.response.send_message("يجب استخدام هذه اللوحة داخل السيرفر.", ephemeral=True)
+            return
+
+        if interaction.channel is not None:
+            zajel_panel_channels[(guild.id, interaction.user.id)] = interaction.channel.id
+
+        target = await _find_member_smart(guild, self.recipient_input.value)
+        if target is None or target.bot:
+            await interaction.response.send_message("لم يتم العثور على العضو المحدد في السيرفر.", ephemeral=True)
+            return
+
+        user_msg = self.message_input.value.strip()
+        if not user_msg:
+            await interaction.response.send_message("نص الرسالة فارغ.", ephemeral=True)
+            return
+
+        clean_body = _format_clean_body(user_msg)
+        dm_embed = discord.Embed(
+            description=f"## {clean_body}",
+            color=discord.Color.dark_theme(),
+            timestamp=discord.utils.utcnow(),
+        )
+        try:
+            await target.send(
+                content=self.prompt_prefix,
+                embed=dm_embed,
+                view=ZajelIncomingMessageView(
+                    guild_id=guild.id,
+                    original_sender_id=interaction.user.id,
+                    kind_label=self.kind_label,
+                ),
+            )
+            if isinstance(interaction.user, discord.Member):
+                await _log_zajel_or_confession(
+                    guild=guild,
+                    kind_label=self.kind_label,
+                    sender=interaction.user,
+                    recipient=target,
+                    body_text=user_msg,
+                )
+            await interaction.response.send_message(
+                f"تم ارسال {self.kind_label} إلى {target.mention} بنجاح.",
+                ephemeral=True,
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            await interaction.response.send_message("حسابه مغلق خاص ولا يمكن إرسال الرسالة له.", ephemeral=True)
+
+
+class ZajelPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="ارسال زاجل", style=discord.ButtonStyle.secondary, custom_id="sudanship_zajel_send_btn")
+    async def open_zajel_modal(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(ZajelSendModal(kind_label="زاجل", prompt_prefix="وصلك زاجل من عضو 🤍"))
+
+    @discord.ui.button(label="ارسال اعتراف", style=discord.ButtonStyle.secondary, custom_id="sudanship_confession_send_btn")
+    async def open_confession_modal(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(ZajelSendModal(kind_label="اعتراف", prompt_prefix="وصلك اعتراف من عضو 🤍"))
+
+
 class BroadcastConfirmationView(discord.ui.View):
     def __init__(self, author_id: int, announcement_text: str, timeout: float = 120.0):
         super().__init__(timeout=timeout)
@@ -487,61 +800,6 @@ class BroadcastConfirmationView(discord.ui.View):
         )
         await interaction.response.edit_message(content=None, embed=cancel_embed, view=self)
         self.stop()
-
-
-class ZajelSendModal(discord.ui.Modal, title="ارسال رسالة زاجل"):
-    recipient_input = discord.ui.TextInput(
-        label="المستلم (منشن أو ID أو اسم العضو)",
-        placeholder="مثال: @username أو 123456789012345678",
-        required=True,
-        max_length=100,
-    )
-    message_input = discord.ui.TextInput(
-        label="رسالتك",
-        style=discord.TextStyle.paragraph,
-        placeholder="اكتب رسالتك هنا...",
-        required=True,
-        max_length=1500,
-    )
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        guild = interaction.guild
-        if guild is None:
-            await interaction.response.send_message("يجب استخدام زاجل داخل السيرفر.", ephemeral=True)
-            return
-
-        target = _resolve_member_by_query(guild, self.recipient_input.value)
-        if target is None or target.bot:
-            await interaction.response.send_message("لم يتم العثور على العضو المحدد في السيرفر.", ephemeral=True)
-            return
-
-        user_msg = self.message_input.value.strip()
-        if not user_msg:
-            await interaction.response.send_message("نص الرسالة فارغ.", ephemeral=True)
-            return
-
-        formatted_lines = [line.strip() for line in user_msg.splitlines() if line.strip()]
-        clean_body = "\n\n".join(formatted_lines) if formatted_lines else user_msg
-
-        dm_embed = discord.Embed(
-            description=f"## {clean_body}",
-            color=discord.Color.dark_theme(),
-            timestamp=discord.utils.utcnow(),
-        )
-        try:
-            await target.send(content="وصلك زاجل من عضو 🤍", embed=dm_embed)
-            await interaction.response.send_message(f"تم ارسال رسالتك عبر زاجل إلى {target.mention} بنجاح.", ephemeral=True)
-        except (discord.Forbidden, discord.HTTPException):
-            await interaction.response.send_message("حسابه مغلق خاص ولا يمكن إرسال الرسالة له.", ephemeral=True)
-
-
-class ZajelPanelView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-
-    @discord.ui.button(label="ارسال زاجل", style=discord.ButtonStyle.secondary, custom_id="sudanship_zajel_send_btn")
-    async def open_zajel_modal(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await interaction.response.send_modal(ZajelSendModal())
 
 
 class AdminLeaveModal(discord.ui.Modal, title="طلب اجازة"):
@@ -698,6 +956,7 @@ intents.members = True
 intents.message_content = True
 intents.voice_states = True
 intents.invites = True
+intents.reactions = True
 
 bot = commands.Bot(command_prefix="-", intents=intents, help_command=None)
 
@@ -716,24 +975,22 @@ jail_prepared_guilds = set()
 warnings_records = load_warnings_data()
 welcome_settings = load_welcome_config()
 extra_points_store = load_extra_points()
+activity_history = load_activity_history()
+reminders_store = load_reminders_data()
 RESTRICTED_CHAT_GUILDS = set()
 INVITE_CACHE = {}
 active_admin_duties = {}
 no_checkin_reported = set()
 member_promotion_tracker = {}
+zajel_panel_channels = {}
 
-PALETTE_COLORS = [
-    ("أحمر", 0xE74C3C),
-    ("أزرق", 0x3498DB),
-    ("أخضر", 0x2ECC71),
-    ("أصفر", 0xF1C40F),
-    ("بنفسجي", 0x9B59B6),
-    ("برتقالي", 0xE67E22),
-    ("وردي", 0xFF69B4),
-    ("سماوي", 0x1ABC9C),
-    ("أبيض", 0xECF0F1),
-    ("رمادي", 0x95A5A6),
-]
+staff_voice_joins = defaultdict(int)
+staff_reaction_counts = defaultdict(int)
+staff_ticket_claims = defaultdict(int)
+channel_message_counts = defaultdict(int)
+guild_total_messages = defaultdict(int)
+guild_total_reactions = defaultdict(int)
+guild_total_voice_joins = defaultdict(int)
 
 
 def is_high_staff_check():
@@ -878,6 +1135,15 @@ def track_member_activity_smartly(guild: discord.Guild, member_id: int) -> None:
         print(f"Promotion milestone reached in guild {guild.id} for user {member_id}: rank {promo['promo_rank']}")
 
 
+def get_guild_timezone(guild_id: int) -> ZoneInfo:
+    tz_map = activity_history.setdefault("guild_timezones", {})
+    tz_name = str(tz_map.get(str(guild_id), DEFAULT_TIMEZONE))
+    try:
+        return ZoneInfo(tz_name)
+    except Exception:
+        return ZoneInfo(DEFAULT_TIMEZONE)
+
+
 def parse_duration_seconds(raw: str):
     if not raw:
         return None
@@ -888,6 +1154,53 @@ def parse_duration_seconds(raw: str):
     if len(token) >= 2 and token[-1] in units and token[:-1].isdigit():
         return int(token[:-1]) * units[token[-1]]
     return None
+
+
+def parse_reminder_target_time(time_expr: str, tz: ZoneInfo) -> datetime.datetime:
+    expr = (time_expr or "").strip().lower()
+    now_utc = discord.utils.utcnow()
+    now_local = now_utc.astimezone(tz)
+
+    rel_match = re.fullmatch(r"(?:بعد\s*)?(\d+)\s*(ث|ثانية|ثواني|د|دقيقة|دقائق|س|ساعة|ساعات|ي|يوم|أيام|ايام)", expr)
+    if rel_match:
+        val = int(rel_match.group(1))
+        unit = rel_match.group(2)
+        if unit.startswith("ث"):
+            delta = datetime.timedelta(seconds=val)
+        elif unit.startswith("د"):
+            delta = datetime.timedelta(minutes=val)
+        elif unit.startswith("س"):
+            delta = datetime.timedelta(hours=val)
+        else:
+            delta = datetime.timedelta(days=val)
+        return (now_utc + delta).astimezone(datetime.timezone.utc)
+
+    is_pm = any(w in expr for w in ["مساء", "مساءً", "م", "pm"])
+    is_am = any(w in expr for w in ["صباح", "صباحاً", "ص", "am"])
+    hm_match = re.search(r"(\d{1,2})(?::(\d{2}))?", expr)
+    if hm_match:
+        hour = int(hm_match.group(1))
+        minute = int(hm_match.group(2) or "0")
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            if is_pm and hour < 12:
+                hour += 12
+            elif is_am and hour == 12:
+                hour = 0
+            elif not is_pm and not is_am and 1 <= hour <= 11:
+                candidate_am = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                if candidate_am > now_local:
+                    return candidate_am.astimezone(datetime.timezone.utc)
+                candidate_pm = now_local.replace(hour=hour + 12, minute=minute, second=0, microsecond=0)
+                if candidate_pm > now_local:
+                    return candidate_pm.astimezone(datetime.timezone.utc)
+                return (candidate_am + datetime.timedelta(days=1)).astimezone(datetime.timezone.utc)
+
+            target_local = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if target_local <= now_local:
+                target_local += datetime.timedelta(days=1)
+            return target_local.astimezone(datetime.timezone.utc)
+
+    raise ValueError("صيغة الوقت غير واضحة. مثال: `8` أو `9 مساءً` أو `20:30` أو `15د` أو `2س`.")
 
 
 def parse_hex_color(raw: str):
@@ -946,7 +1259,7 @@ def _resolve_member_by_query(guild: discord.Guild, query: str):
         m = guild.get_member(int(cleaned))
         if m is not None:
             return m
-    lower_q = q.lower()
+    lower_q = q.lower().lstrip("@")
     for m in guild.members:
         if m.name.lower() == lower_q or m.display_name.lower() == lower_q:
             return m
@@ -1015,11 +1328,32 @@ def _get_live_voice_seconds(guild_id: int, member_id: int) -> int:
 
 def _format_khartoum_time(dt: datetime.datetime) -> str:
     try:
-        from zoneinfo import ZoneInfo
         local_dt = dt.astimezone(ZoneInfo("Africa/Khartoum"))
     except Exception:
         local_dt = dt + datetime.timedelta(hours=2)
     return local_dt.strftime("%I:%M %p")
+
+
+def _build_guild_activity_snapshot(guild: discord.Guild) -> dict:
+    msgs = guild_total_messages.get(guild.id, 0)
+    reactions = guild_total_reactions.get(guild.id, 0)
+    v_joins = guild_total_voice_joins.get(guild.id, 0)
+    v_mins = sum(_get_live_voice_seconds(guild.id, m.id) for m in guild.members if not m.bot) // 60
+    active_ch_list = []
+    for ch in guild.text_channels:
+        c_msgs = channel_message_counts.get((guild.id, ch.id), 0)
+        if c_msgs > 0:
+            active_ch_list.append((ch.mention, c_msgs))
+    active_ch_list.sort(key=lambda x: x[1], reverse=True)
+    score = msgs + reactions * 2 + v_mins * 3 + v_joins * 5
+    return {
+        "messages": msgs,
+        "reactions": reactions,
+        "voice_joins": v_joins,
+        "voice_minutes": v_mins,
+        "score": score,
+        "top_channels": active_ch_list[:5],
+    }
 
 
 async def _check_and_complete_admin_duty(guild: discord.Guild, member_id: int) -> None:
@@ -1139,7 +1473,6 @@ async def _process_overdue_admin_reports(guild: discord.Guild, now: datetime.dat
 def get_current_thursday_info() -> tuple:
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     try:
-        from zoneinfo import ZoneInfo
         now_local = now_utc.astimezone(ZoneInfo("Africa/Khartoum"))
     except Exception:
         now_local = now_utc + datetime.timedelta(hours=2)
@@ -1223,13 +1556,67 @@ async def before_admin_duty_monitor() -> None:
     await bot.wait_until_ready()
 
 
+@tasks.loop(seconds=20)
+async def reminders_monitor_task() -> None:
+    items = reminders_store.get("items", [])
+    if not items:
+        return
+
+    now_ts = discord.utils.utcnow().timestamp()
+    remaining = []
+    changed = False
+
+    for rem in items:
+        due_ts = float(rem.get("due_ts", 0))
+        if now_ts < due_ts:
+            remaining.append(rem)
+            continue
+
+        changed = True
+        guild = bot.get_guild(int(rem.get("guild_id", 0)))
+        channel = guild.get_channel(int(rem.get("channel_id", 0))) if guild else None
+        author_id = int(rem.get("author_id", 0))
+        topic = str(rem.get("topic", "موعدك")).strip()
+        mention_all = bool(rem.get("mention_all", False))
+
+        mention_str = "@everyone" if mention_all else f"<@{author_id}>"
+        allowed = discord.AllowedMentions(everyone=mention_all, users=not mention_all)
+
+        if isinstance(channel, discord.TextChannel):
+            try:
+                await channel.send(
+                    content=f"{mention_str} — تذكير: **{topic}**",
+                    allowed_mentions=allowed,
+                )
+            except discord.Forbidden:
+                pass
+        elif guild is not None:
+            member = guild.get_member(author_id)
+            if member is not None:
+                try:
+                    await member.send(f"تذكير: **{topic}**")
+                except discord.Forbidden:
+                    pass
+
+    if changed:
+        reminders_store["items"] = remaining
+        save_reminders_data(reminders_store)
+
+
+@reminders_monitor_task.before_loop
+async def before_reminders_monitor() -> None:
+    await bot.wait_until_ready()
+
+
 @bot.event
 async def on_ready() -> None:
-    global jailed_saved_roles, warnings_records, welcome_settings, extra_points_store
+    global jailed_saved_roles, warnings_records, welcome_settings, extra_points_store, activity_history, reminders_store
     jailed_saved_roles = load_jailed_roles()
     warnings_records = load_warnings_data()
     welcome_settings = load_welcome_config()
     extra_points_store = load_extra_points()
+    activity_history = load_activity_history()
+    reminders_store = load_reminders_data()
 
     bot.add_view(ZajelPanelView())
     bot.add_view(AdminControlPanelView())
@@ -1248,6 +1635,8 @@ async def on_ready() -> None:
         disappearance_radar_task.start()
     if not admin_duty_monitor_task.is_running():
         admin_duty_monitor_task.start()
+    if not reminders_monitor_task.is_running():
+        reminders_monitor_task.start()
 
 
 @bot.event
@@ -1271,6 +1660,21 @@ async def on_member_join(member: discord.Member) -> None:
         await _send_welcome_for_member(guild, member)
     except Exception as exc:
         print(f"Welcome send error: {exc}")
+
+
+@bot.event
+async def on_reaction_add(reaction: discord.Reaction, user: discord.abc.User) -> None:
+    if user.bot:
+        return
+    msg = reaction.message
+    if msg.guild is None:
+        return
+    gid = msg.guild.id
+    uid = user.id
+    guild_total_reactions[gid] += 1
+    last_seen_times[(gid, uid)] = discord.utils.utcnow()
+    if isinstance(user, discord.Member) and has_management_or_high_staff_role(user):
+        staff_reaction_counts[(gid, uid)] += 1
 
 
 @bot.event
@@ -1303,6 +1707,20 @@ async def on_message(message: discord.Message) -> None:
         now = discord.utils.utcnow()
 
         chat_msg_counts[(gid, uid)] += 1
+        guild_total_messages[gid] += 1
+        if isinstance(message.channel, discord.TextChannel):
+            channel_message_counts[(gid, message.channel.id)] += 1
+            ch_name_lower = message.channel.name.lower()
+            is_ticket_context = (
+                "ticket" in ch_name_lower
+                or "تكت" in ch_name_lower
+                or "تذكرة" in ch_name_lower
+                or "claim" in message.content.lower()
+                or "استلام" in message.content
+            )
+            if is_ticket_context and isinstance(message.author, discord.Member) and has_management_or_high_staff_role(message.author):
+                staff_ticket_claims[(gid, uid)] += 1
+
         last_seen_times[(gid, uid)] = now
         no_checkin_reported.discard((gid, uid))
         radar_alerted_members.discard((gid, uid))
@@ -1344,6 +1762,10 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
         last_seen_times[key] = now
         no_checkin_reported.discard(key)
         radar_alerted_members.discard(key)
+        if before.channel != after.channel:
+            guild_total_voice_joins[member.guild.id] += 1
+            if has_management_or_high_staff_role(member):
+                staff_voice_joins[key] += 1
     else:
         voice_join_times.pop(key, None)
         last_seen_times[key] = now
@@ -1374,6 +1796,182 @@ async def check_command(ctx: commands.Context) -> None:
     if human_count is not None and bot_count is not None:
         embed.add_field(name="البشر / البوتات", value=f"{human_count} بشر | {bot_count} بوت", inline=True)
     await ctx.send(embed=embed)
+
+
+@bot.command(name="تقرير")
+@commands.guild_only()
+@is_high_staff_check()
+async def server_report_command(ctx: commands.Context) -> None:
+    guild = ctx.guild
+    now = discord.utils.utcnow()
+    snap = _build_guild_activity_snapshot(guild)
+
+    weeks_map = activity_history.setdefault("weeks", {}).setdefault(str(guild.id), [])
+    prev_week = weeks_map[-1] if weeks_map else None
+
+    if prev_week:
+        prev_msgs = int(prev_week.get("messages", 0))
+        prev_score = int(prev_week.get("score", 0))
+        msg_diff = snap["messages"] - prev_msgs
+        msg_pct = round((msg_diff / prev_msgs) * 100, 1) if prev_msgs > 0 else (100.0 if snap["messages"] > 0 else 0.0)
+        score_pct = round(((snap["score"] - prev_score) / prev_score) * 100, 1) if prev_score > 0 else (100.0 if snap["score"] > 0 else 0.0)
+        sign_msg = "+" if msg_pct >= 0 else ""
+        sign_score = "+" if score_pct >= 0 else ""
+        comparison_txt = (
+            f"مقارنة بالأسبوع السابق:\n"
+            f"• المحادثات: **{sign_msg}{msg_pct}%** (السابق: `{prev_msgs}` | الحالي: `{snap['messages']}`)\n"
+            f"• مؤشر التفاعل العام: **{sign_score}{score_pct}%** (السابق: `{prev_score}` | الحالي: `{snap['score']}`)"
+        )
+    else:
+        comparison_txt = "لا يوجد أسبوع سابق مسجل بعد؛ تم حفظ لقطة الأسبوع الحالي كمرجع للمقارنة القادمة."
+
+    weeks_map.append({
+        "recorded_at": now.isoformat(),
+        "messages": snap["messages"],
+        "reactions": snap["reactions"],
+        "voice_minutes": snap["voice_minutes"],
+        "score": snap["score"],
+    })
+    if len(weeks_map) > 12:
+        del weeks_map[:-12]
+    save_activity_history(activity_history)
+
+    top_ch_txt = "\n".join(f"• {ch_m}: **{cnt}** رسالة" for ch_m, cnt in snap["top_channels"]) or "• لا يوجد نشاط رسائل مسجل بعد"
+    online_humans = sum(1 for m in guild.members if not m.bot and m.status != discord.Status.offline)
+    active_vc_users = sum(1 for vc in guild.voice_channels for m in vc.members if not m.bot)
+
+    embed = discord.Embed(
+        title=f"تقرير نشاط السيرفر الذكي — {guild.name}",
+        description=comparison_txt,
+        color=discord.Color.teal(),
+        timestamp=now,
+    )
+    embed.add_field(name="إجمالي الرسائل والمحادثات", value=f"**{snap['messages']}** رسالة", inline=True)
+    embed.add_field(name="التفاعلات (Reactions)", value=f"**{snap['reactions']}** تفاعل", inline=True)
+    embed.add_field(name="دخول الغرف الصوتية", value=f"**{snap['voice_joins']}** مرة (`{snap['voice_minutes']}` د)", inline=True)
+    embed.add_field(name="المتصلون / الفويس الآن", value=f"**{online_humans}** متصل | **{active_vc_users}** في الفويس", inline=True)
+    embed.add_field(name="القنوات الأكثر نشاطاً", value=top_ch_txt, inline=False)
+
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="رقابة_ادارية", aliases=["رقابة", "نشاط_اداري", "مراقبة_الادارة"])
+@commands.guild_only()
+@is_high_staff_check()
+async def staff_monitoring_command(ctx: commands.Context, member: discord.Member = None) -> None:
+    guild = ctx.guild
+    if member is not None:
+        staff_list = [member]
+    else:
+        staff_list = [m for m in guild.members if not m.bot and has_management_or_high_staff_role(m)]
+
+    if not staff_list:
+        await ctx.send("لا يوجد إداريون مسجلون برول `high staff` أو `management`.")
+        return
+
+    lines = []
+    for m in staff_list[:15]:
+        key = (guild.id, m.id)
+        msgs = chat_msg_counts.get(key, 0)
+        vc_joins = staff_voice_joins.get(key, 0)
+        vc_mins = _get_live_voice_seconds(guild.id, m.id) // 60
+        reacts = staff_reaction_counts.get(key, 0)
+        tickets = staff_ticket_claims.get(key, 0)
+        lines.append(
+            f"**{m.mention}**\n"
+            f"• تكتات مستلمة: `{tickets}` | فويس: `{vc_joins}` دخول (`{vc_mins}` د) | رسائل: `{msgs}` | رياكت: `{reacts}`"
+        )
+
+    embed = discord.Embed(
+        title="نظام مراقبة النشاط الإداري",
+        description="\n\n".join(lines),
+        color=discord.Color.blurple(),
+        timestamp=discord.utils.utcnow(),
+    )
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="ذكرني", aliases=["تذكير", "remind"])
+@commands.guild_only()
+async def reminder_command(ctx: commands.Context, *, raw_args: str = None) -> None:
+    if not raw_args or not raw_args.strip():
+        await ctx.send("الاستخدام: `-ذكرني <الوقت> <الموضوع>` مثل: `-ذكرني 8 فعالية` أو `-ذكرني 9 مساءً قراية`")
+        return
+
+    tz = get_guild_timezone(ctx.guild.id)
+    cleaned = raw_args.strip()
+    due_utc = None
+    topic = ""
+
+    rel_prefix = re.match(r"^((?:بعد\s*)?\d+\s*(?:ث|ثانية|ثواني|د|دقيقة|دقائق|س|ساعة|ساعات|ي|يوم|أيام|ايام))\s*(.*)$", cleaned, flags=re.IGNORECASE)
+    if rel_prefix:
+        try:
+            due_utc = parse_reminder_target_time(rel_prefix.group(1), tz)
+            topic = rel_prefix.group(2).strip() or "موعدك"
+        except ValueError:
+            due_utc = None
+
+    if due_utc is None:
+        clock_prefix = re.match(r"^(\d{1,2}(?::\d{2})?\s*(?:صباحاً|صباح|مساءً|مساء|ص|م|am|pm)?)\s*(.*)$", cleaned, flags=re.IGNORECASE)
+        if clock_prefix:
+            try:
+                due_utc = parse_reminder_target_time(clock_prefix.group(1), tz)
+                topic = clock_prefix.group(2).strip() or "موعدك"
+            except ValueError:
+                due_utc = None
+
+    if due_utc is None:
+        tokens = cleaned.split()
+        for i in range(1, min(4, len(tokens) + 1)):
+            candidate_time = " ".join(tokens[:i])
+            try:
+                due_utc = parse_reminder_target_time(candidate_time, tz)
+                topic = " ".join(tokens[i:]).strip() or "موعدك"
+                break
+            except ValueError:
+                continue
+
+    if due_utc is None:
+        await ctx.send("لم أتمكن من فهم الوقت. مثال: `-ذكرني 8 فعالية` أو `-ذكرني 9 مساءً قراية` أو `-ذكرني 15د مراجعة`")
+        return
+
+    lower_topic = topic.lower()
+    mention_all = ("everyone" in lower_topic) or ("@everyone" in lower_topic) or ("الجميع" in topic)
+    clean_topic = re.sub(r"@?everyone|الجميع", "", topic, flags=re.IGNORECASE).strip() or "موعدك"
+
+    reminders_store.setdefault("items", []).append({
+        "guild_id": ctx.guild.id,
+        "channel_id": ctx.channel.id,
+        "author_id": ctx.author.id,
+        "topic": clean_topic,
+        "due_ts": due_utc.timestamp(),
+        "mention_all": mention_all,
+    })
+    save_reminders_data(reminders_store)
+
+    local_dt = due_utc.astimezone(tz)
+    scope_txt = "@everyone" if mention_all else ctx.author.mention
+    await ctx.send(
+        f"تم ضبط التذكير لـ {scope_txt} عن **{clean_topic}** في الساعة **{local_dt.strftime('%I:%M %p')}** (`{tz.key}`)."
+    )
+
+
+@bot.command(name="منطقة_زمنية", aliases=["timezone"])
+@commands.guild_only()
+@is_high_staff_check()
+async def set_timezone_command(ctx: commands.Context, tz_name: str = None) -> None:
+    if not tz_name:
+        cur = get_guild_timezone(ctx.guild.id).key
+        await ctx.send(f"المنطقة الزمنية الحالية: `{cur}`. مثال للتغيير: `-منطقة_زمنية Africa/Cairo` أو `UTC` أو `Asia/Riyadh`")
+        return
+    try:
+        ZoneInfo(tz_name.strip())
+    except Exception:
+        await ctx.send("اسم المنطقة الزمنية غير صحيح. مثال: `Africa/Khartoum` أو `Africa/Cairo` أو `UTC`.")
+        return
+    activity_history.setdefault("guild_timezones", {})[str(ctx.guild.id)] = tz_name.strip()
+    save_activity_history(activity_history)
+    await ctx.send(f"تم تحديث المنطقة الزمنية للسيرفر إلى `{tz_name.strip()}`.")
 
 
 @bot.command(name="اعلان")
@@ -1717,6 +2315,9 @@ async def clear_all_warnings_command(ctx: commands.Context, member=None) -> None
 @commands.guild_only()
 @is_high_staff_check()
 async def setup_zajel_panel_command(ctx: commands.Context) -> None:
+    if isinstance(ctx.channel, discord.TextChannel):
+        zajel_panel_channels[(ctx.guild.id, ctx.author.id)] = ctx.channel.id
+    await get_or_create_named_text_channel(ctx.guild, ZAJEL_CONFESSION_LOG_CHANNEL_NAME, private_for_staff=True)
     banner_file = await build_banner_attachment(ctx.guild)
     embed = discord.Embed(
         description="مرحبا بك يا عضو sudanship انا زاجل اكتب رسالتك لشخص وسوف تصله في الخاص :",
@@ -1789,7 +2390,8 @@ async def public_commands_list(ctx: commands.Context) -> None:
             "`-level [@عضو]` — عرض مستواك الحالي والترقيات\n"
             "`-toplevel [daily/weekly]` — عرض متصدرين اللفلات\n"
             "`-نقاطي` — عرض نقاطك الحالية\n"
-            "`-توب` — عرض متصدرين التفاعل والنقاط"
+            "`-توب` — عرض متصدرين التفاعل والنقاط\n"
+            "`-ذكرني <الوقت> <الموضوع>` — ضبط تذكير موعد"
         ),
         color=discord.Color.blurple(),
     )
@@ -1807,8 +2409,8 @@ async def extra_help_command(ctx: commands.Context) -> None:
         timestamp=discord.utils.utcnow(),
     )
     embed.add_field(
-        name="اللوحات والنشر",
-        value="-لوحة_زاجل، -لوحة_الادارة، -نشر #news/#events",
+        name="اللوحات والنشر والرقابة",
+        value="-لوحة_زاجل، -لوحة_الادارة، -نشر #news/#events، -تقرير، -رقابة_ادارية، -منطقة_زمنية",
         inline=False,
     )
     embed.add_field(
