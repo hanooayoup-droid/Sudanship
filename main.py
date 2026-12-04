@@ -234,13 +234,6 @@ def set_manual_log_channel(guild_id: int, slot_num: int, channel_id: int) -> Non
     save_activity_history(activity_history)
 
 
-def get_high_staff_silent_mentions(guild: discord.Guild) -> str:
-    staff_members = [m.mention for m in guild.members if not m.bot and has_high_staff_role(m)]
-    if not staff_members:
-        return ""
-    return "@silent " + " ".join(staff_members)
-
-
 def get_saturday_week_key(guild_id: int, now_utc: datetime.datetime = None) -> str:
     now = now_utc or discord.utils.utcnow()
     tz = get_guild_timezone(guild_id)
@@ -252,7 +245,7 @@ def get_saturday_week_key(guild_id: int, now_utc: datetime.datetime = None) -> s
 
 def _empty_day_record() -> dict:
     return {
-        "attended": False,
+        "tasks_completed": False,
         "voice_joins": 0,
         "voice_minutes": 0,
         "reactions": 0,
@@ -313,7 +306,7 @@ def get_weekly_mgmt_record(guild_id: int, member_id: int) -> dict:
     return m_rec
 
 
-def _mark_mgmt_activity_in_record(guild_id: int, member_id: int, field: str, amount: int = 1, attended: bool = True) -> dict:
+def _mark_mgmt_activity_in_record(guild_id: int, member_id: int, field: str, amount: int = 1) -> dict:
     rec = get_weekly_mgmt_record(guild_id, member_id)
     now_local = discord.utils.utcnow().astimezone(get_guild_timezone(guild_id))
     today_key = now_local.date().isoformat()
@@ -322,20 +315,62 @@ def _mark_mgmt_activity_in_record(guild_id: int, member_id: int, field: str, amo
 
     today_rec = rec.setdefault("today", _empty_day_record())
     today_rec[field] = int(today_rec.get(field, 0)) + amount
-    if attended:
-        today_rec["attended"] = True
 
     day_entry = rec.setdefault("days", {}).setdefault(today_key, _empty_day_record())
     day_entry[field] = int(day_entry.get(field, 0)) + amount
-    if attended:
-        day_entry["attended"] = True
 
     save_staff_monitoring_data(staff_monitoring_store)
     return rec
 
 
-def mark_mgmt_attendance_checkin(guild_id: int, member_id: int) -> dict:
-    return _mark_mgmt_activity_in_record(guild_id, member_id, "server_minutes", amount=0, attended=True)
+def _mark_mgmt_tasks_completed(guild_id: int, member_id: int) -> None:
+    rec = get_weekly_mgmt_record(guild_id, member_id)
+    now_local = discord.utils.utcnow().astimezone(get_guild_timezone(guild_id))
+    today_key = now_local.date().isoformat()
+
+    today_rec = rec.setdefault("today", _empty_day_record())
+    today_rec["tasks_completed"] = True
+
+    day_entry = rec.setdefault("days", {}).setdefault(today_key, _empty_day_record())
+    day_entry["tasks_completed"] = True
+
+    save_staff_monitoring_data(staff_monitoring_store)
+
+
+def _is_mgmt_present_today(guild: discord.Guild, member_id: int) -> bool:
+    rec = get_weekly_mgmt_record(guild.id, member_id)
+    today_rec = rec.get("today", _empty_day_record())
+    if bool(today_rec.get("tasks_completed")):
+        return True
+    duty = active_admin_duties.get((guild.id, member_id))
+    if duty and bool(duty.get("completed")):
+        return True
+    return False
+
+
+def _sync_management_roster_and_records(guild: discord.Guild) -> list:
+    get_weekly_mgmt_record(guild.id, 0)
+    current_mgmt = [m for m in guild.members if not m.bot and has_management_role(m)]
+    current_ids = {str(m.id) for m in current_mgmt}
+
+    week_key = get_saturday_week_key(guild.id)
+    tz = get_guild_timezone(guild.id)
+    today_key = discord.utils.utcnow().astimezone(tz).date().isoformat()
+    g_entry = staff_monitoring_store.setdefault("guilds", {}).setdefault(
+        str(guild.id),
+        {"week_key": week_key, "day_key": today_key, "members": {}},
+    )
+    members_map = g_entry.setdefault("members", {})
+    stale_keys = [uid_str for uid_str in list(members_map.keys()) if uid_str != "0" and uid_str not in current_ids]
+    if stale_keys:
+        for k in stale_keys:
+            members_map.pop(k, None)
+        save_staff_monitoring_data(staff_monitoring_store)
+
+    for m in current_mgmt:
+        get_weekly_mgmt_record(guild.id, m.id)
+
+    return current_mgmt
 
 
 async def _send_management_movement_log(guild: discord.Guild, member: discord.Member, movement_text: str) -> None:
@@ -344,11 +379,9 @@ async def _send_management_movement_log(guild: discord.Guild, member: discord.Me
     log_ch = get_manual_log_channel(guild, 3)
     if log_ch is None:
         return
-    silent_mentions = get_high_staff_silent_mentions(guild)
-    content = f"{movement_text}\n{silent_mentions}".strip()
     try:
         await log_ch.send(
-            content=content,
+            content=movement_text,
             allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
         )
     except discord.Forbidden:
@@ -1076,16 +1109,14 @@ class AdminControlPanelView(discord.ui.View):
             "overdue_reported": False,
         }
         no_checkin_reported.discard(key)
-        if has_management_role(interaction.user):
-            mark_mgmt_attendance_checkin(guild.id, interaction.user.id)
 
         tasks_embed = discord.Embed(
-            title="تم تسجيل حضورك — المهام اليومية",
+            title="تم تسجيل بدء الشفت — المهام اليومية",
             description=(
-                "مهامك اليومية المطلوبة:\n"
-                "1. التواجد voice ساعة\n"
-                "2. تحريك chat 10 دقايق\n\n"
-                "البوت يراقب تقدمك تلقائياً، وعند اكتمال المهام سيتم اشعارك وتسجيلها في اللوق."
+                "لن يُحتسب لك حضور (.ح) إلا بعد إتمام المهام المطلوبة:\n"
+                "1. التواجد في voice لمدة ساعة\n"
+                "2. تحريك chat لمدة 10 دقائق\n\n"
+                "إذا لم تكتمل المهام يُسجل لك غياب (.غ)."
             ),
             color=discord.Color.blue(),
             timestamp=now,
@@ -1604,10 +1635,13 @@ async def _check_and_complete_admin_duty(guild: discord.Guild, member_id: int) -
     elapsed_mins = max(1, int((now - duty["start_time"]).total_seconds() // 60))
     member = guild.get_member(member_id)
 
+    if member is not None and has_management_role(member):
+        _mark_mgmt_tasks_completed(guild.id, member_id)
+
     try:
         panel_ch = guild.get_channel(duty["panel_channel_id"])
         if isinstance(panel_ch, discord.TextChannel) and member is not None:
-            notice = await panel_ch.send(f"{member.mention} المهام اكتملت بنجاح.")
+            notice = await panel_ch.send(f"{member.mention} المهام اكتملت بنجاح وتم تسجيل حضورك (.ح).")
             await asyncio.sleep(8)
             try:
                 await notice.delete()
@@ -1621,7 +1655,7 @@ async def _check_and_complete_admin_duty(guild: discord.Guild, member_id: int) -
         start_str = _format_khartoum_time(duty["start_time"])
         end_str = _format_khartoum_time(now)
         log_embed = discord.Embed(
-            title="سجل إتمام مهام الإدارة اليومية",
+            title="سجل إتمام مهام الإدارة اليومية (.ح)",
             description=f"أتم الإداري {member.mention if member else f'<@{member_id}>'} جميع مهامه اليومية.",
             color=discord.Color.green(),
             timestamp=now,
@@ -1631,7 +1665,7 @@ async def _check_and_complete_admin_duty(guild: discord.Guild, member_id: int) -
         log_embed.add_field(name="المدة المستغرقة", value=f"{elapsed_mins} دقيقة", inline=True)
         log_embed.add_field(name="وقت البداية", value=start_str, inline=True)
         log_embed.add_field(name="وقت الانتهاء", value=end_str, inline=True)
-        log_embed.add_field(name="الحالة", value="مكتمل (فويس ساعة + شات 10 دقائق)", inline=False)
+        log_embed.add_field(name="الحالة", value=".ح (فويس ساعة + تحريك شات 10 دقائق)", inline=False)
         try:
             await log_ch.send(embed=log_embed)
         except discord.Forbidden:
@@ -1672,19 +1706,17 @@ async def _process_overdue_admin_reports(guild: discord.Guild, now: datetime.dat
     sections = []
     if no_checkin_mentions:
         sections.append(
-            "**إداريون لم يسجلوا حضور لمدة 24 ساعة:**\n"
+            "**إداريون مسجل عليهم غياب (.غ) لعدم تسجيل الحضور لمدة 24 ساعة:**\n"
             + " ".join(no_checkin_mentions)
-            + "\nالعضو ما سجل حضور."
         )
     if overdue_incomplete_mentions:
         sections.append(
-            "**إداريون لم يكملوا المهام خلال 24 ساعة من تسجيل الحضور:**\n"
+            "**إداريون مسجل عليهم غياب (.غ) لعدم إتمام المهام (فويس ساعة + شات 10 دقائق):**\n"
             + " ".join(overdue_incomplete_mentions)
-            + "\nلم يتم إتمام المهام اليومية (فويس ساعة + شات 10 دقائق)."
         )
 
     report_embed = discord.Embed(
-        title="تقرير متابعة الإدارة (24 ساعة)",
+        title="تقرير متابعة الإدارة (.غ / .ح — 24 ساعة)",
         description="\n\n".join(sections),
         color=discord.Color.red(),
         timestamp=now,
@@ -1770,7 +1802,6 @@ async def admin_duty_monitor_task() -> None:
             await _check_and_complete_admin_duty(guild, member_id)
 
     for guild in bot.guilds:
-        get_weekly_mgmt_record(guild.id, 0)
         await _process_overdue_admin_reports(guild, now)
         for m in guild.members:
             if not m.bot:
@@ -1783,28 +1814,25 @@ async def before_admin_duty_monitor() -> None:
 
 
 @tasks.loop(minutes=10)
-async def periodic_server_report_task() -> None:
+async def roster_and_report_refresh_task() -> None:
     enabled_guilds = set(activity_history.get("auto_report_guilds", []))
-    if not enabled_guilds:
-        return
-
     now = discord.utils.utcnow()
+
     for guild in bot.guilds:
-        if guild.id not in enabled_guilds:
-            continue
-        report_log_ch = get_manual_log_channel(guild, 5)
-        if report_log_ch is None:
-            continue
-        embed = _build_weekly_report_embed(guild, now, record_snapshot=False)
-        embed.set_footer(text="تحديث تلقائي كل 10 دقائق")
-        try:
-            await report_log_ch.send(embed=embed)
-        except discord.Forbidden:
-            pass
+        _sync_management_roster_and_records(guild)
+        if guild.id in enabled_guilds:
+            report_log_ch = get_manual_log_channel(guild, 5)
+            if report_log_ch is not None:
+                embed = _build_weekly_report_embed(guild, now, record_snapshot=False)
+                embed.set_footer(text="تحديث تلقائي كل 10 دقائق")
+                try:
+                    await report_log_ch.send(embed=embed)
+                except discord.Forbidden:
+                    pass
 
 
-@periodic_server_report_task.before_loop
-async def before_periodic_server_report() -> None:
+@roster_and_report_refresh_task.before_loop
+async def before_roster_and_report_refresh() -> None:
     await bot.wait_until_ready()
 
 
@@ -1877,7 +1905,7 @@ async def on_ready() -> None:
     now = discord.utils.utcnow()
     for g in bot.guilds:
         await _cache_guild_invites(g)
-        get_weekly_mgmt_record(g.id, 0)
+        _sync_management_roster_and_records(g)
         for m in g.members:
             if not m.bot:
                 track_member_activity_smartly(g, m.id)
@@ -1889,8 +1917,8 @@ async def on_ready() -> None:
         disappearance_radar_task.start()
     if not admin_duty_monitor_task.is_running():
         admin_duty_monitor_task.start()
-    if not periodic_server_report_task.is_running():
-        periodic_server_report_task.start()
+    if not roster_and_report_refresh_task.is_running():
+        roster_and_report_refresh_task.start()
     if not reminders_monitor_task.is_running():
         reminders_monitor_task.start()
 
@@ -1931,7 +1959,7 @@ async def on_reaction_add(reaction: discord.Reaction, user: discord.abc.User) ->
     last_seen_times[(gid, uid)] = discord.utils.utcnow()
 
     if isinstance(user, discord.Member) and has_management_role(user):
-        _mark_mgmt_activity_in_record(gid, uid, "reactions", amount=1, attended=True)
+        _mark_mgmt_activity_in_record(gid, uid, "reactions", amount=1)
         ch_mention = msg.channel.mention if isinstance(msg.channel, discord.TextChannel) else "قناة نصية"
         await _send_management_movement_log(
             msg.guild,
@@ -1994,16 +2022,16 @@ async def on_message(message: discord.Message) -> None:
                 or "استلام" in message.content
             )
             if isinstance(message.author, discord.Member) and has_management_role(message.author):
-                _mark_mgmt_activity_in_record(gid, uid, "messages", amount=1, attended=True)
+                _mark_mgmt_activity_in_record(gid, uid, "messages", amount=1)
 
                 cur_min = int(now.timestamp() // 60)
                 last_min = mgmt_active_minute_tracker.get((gid, uid))
                 if last_min != cur_min:
                     mgmt_active_minute_tracker[(gid, uid)] = cur_min
-                    _mark_mgmt_activity_in_record(gid, uid, "server_minutes", amount=1, attended=True)
+                    _mark_mgmt_activity_in_record(gid, uid, "server_minutes", amount=1)
 
                 if is_ticket_context:
-                    _mark_mgmt_activity_in_record(gid, uid, "ticket_claims", amount=1, attended=True)
+                    _mark_mgmt_activity_in_record(gid, uid, "ticket_claims", amount=1)
                     await _send_management_movement_log(
                         message.guild,
                         message.author,
@@ -2050,8 +2078,8 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
         if before.channel is not None and before.channel != after.channel and key in mgmt_voice_session_starts:
             sess_start = mgmt_voice_session_starts.pop(key)
             mins_spent = max(1, int((now - sess_start).total_seconds() // 60))
-            _mark_mgmt_activity_in_record(member.guild.id, member.id, "voice_minutes", amount=mins_spent, attended=True)
-            _mark_mgmt_activity_in_record(member.guild.id, member.id, "server_minutes", amount=mins_spent, attended=True)
+            _mark_mgmt_activity_in_record(member.guild.id, member.id, "voice_minutes", amount=mins_spent)
+            _mark_mgmt_activity_in_record(member.guild.id, member.id, "server_minutes", amount=mins_spent)
             await _send_management_movement_log(
                 member.guild,
                 member,
@@ -2060,7 +2088,7 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
 
         if after.channel is not None and before.channel != after.channel:
             mgmt_voice_session_starts[key] = now
-            _mark_mgmt_activity_in_record(member.guild.id, member.id, "voice_joins", amount=1, attended=True)
+            _mark_mgmt_activity_in_record(member.guild.id, member.id, "voice_joins", amount=1)
             await _send_management_movement_log(
                 member.guild,
                 member,
@@ -2079,13 +2107,15 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
         last_seen_times[key] = now
 
     track_member_activity_smartly(member.guild, member.id)
+    if key in active_admin_duties:
+        await _check_and_complete_admin_duty(member.guild, member.id)
 
 
-def _sanitize_emoji_name(raw_name: str) -> str:
+def _sanitize_asset_name(raw_name: str, default_prefix: str = "asset") -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_]", "_", (raw_name or "").strip())
     cleaned = re.sub(r"_+", "_", cleaned).strip("_")
     if len(cleaned) < 2:
-        cleaned = f"emoji_{random.randint(100, 999)}"
+        cleaned = f"{default_prefix}_{random.randint(100, 999)}"
     return cleaned[:32]
 
 
@@ -2124,18 +2154,49 @@ def _prepare_emoji_bytes(raw_bytes: bytes, prefer_animated: bool = True) -> tupl
     return out_png.getvalue(), False
 
 
-@bot.command(name="addmj", aliases=["addemoji", "إضافة_إيموجي"])
-@commands.guild_only()
-@is_high_staff_check()
-async def add_custom_emoji_command(ctx: commands.Context, *, args: str = None) -> None:
-    raw_arg = (args or "").strip()
+def _prepare_sticker_file(raw_bytes: bytes, filename_base: str) -> tuple:
+    im = Image.open(io.BytesIO(raw_bytes))
+    is_anim = bool(getattr(im, "is_animated", False) and getattr(im, "n_frames", 1) > 1)
+
+    if is_anim:
+        frames = []
+        durations = []
+        max_frames = min(im.n_frames, 50)
+        for frame_idx in range(max_frames):
+            im.seek(frame_idx)
+            frame_rgba = im.convert("RGBA").resize((320, 320), Image.Resampling.LANCZOS)
+            frames.append(frame_rgba)
+            durations.append(int(im.info.get("duration", 60)))
+
+        out_gif = io.BytesIO()
+        frames[0].save(
+            out_gif,
+            format="GIF",
+            save_all=True,
+            append_images=frames[1:],
+            loop=0,
+            duration=durations,
+            disposal=2,
+        )
+        data = out_gif.getvalue()
+        if len(data) <= 512 * 1024:
+            return discord.File(io.BytesIO(data), filename=f"{filename_base}.gif"), True
+
+    im.seek(0)
+    static_rgba = im.convert("RGBA").resize((320, 320), Image.Resampling.LANCZOS)
+    out_png = io.BytesIO()
+    static_rgba.save(out_png, format="PNG", optimize=True)
+    return discord.File(io.BytesIO(out_png.getvalue()), filename=f"{filename_base}.png"), False
+
+
+async def _extract_media_from_context(ctx: commands.Context, raw_arg: str):
     raw_bytes = None
     suggested_name = None
 
     if ctx.message and ctx.message.attachments:
         att = ctx.message.attachments[0]
         raw_bytes = await att.read()
-        suggested_name = os.path.splitext(att.filename or "emoji")[0]
+        suggested_name = os.path.splitext(att.filename or "asset")[0]
 
     if raw_bytes is None and ctx.message and ctx.message.stickers:
         stk = ctx.message.stickers[0]
@@ -2160,14 +2221,14 @@ async def add_custom_emoji_command(ctx: commands.Context, *, args: str = None) -
                 u = url_match.group(1).strip("<>")
                 raw_bytes = await asyncio.to_thread(lambda: urllib.request.urlopen(u, timeout=12).read())
                 path_part = u.split("?")[0].rstrip("/").split("/")[-1]
-                suggested_name = os.path.splitext(path_part)[0] or "emoji"
+                suggested_name = os.path.splitext(path_part)[0] or "asset"
 
     if raw_bytes is None and ctx.message and ctx.message.reference and ctx.message.reference.resolved:
         ref_msg = ctx.message.reference.resolved
         if isinstance(ref_msg, discord.Message):
             if ref_msg.attachments:
                 raw_bytes = await ref_msg.attachments[0].read()
-                suggested_name = os.path.splitext(ref_msg.attachments[0].filename or "emoji")[0]
+                suggested_name = os.path.splitext(ref_msg.attachments[0].filename or "asset")[0]
             elif ref_msg.stickers:
                 stk = ref_msg.stickers[0]
                 suggested_name = stk.name
@@ -2181,8 +2242,18 @@ async def add_custom_emoji_command(ctx: commands.Context, *, args: str = None) -
                     em_url = f"https://cdn.discordapp.com/emojis/{m_em.group(2)}.{ext}?size=128&quality=lossless"
                     raw_bytes = await asyncio.to_thread(lambda: urllib.request.urlopen(em_url, timeout=12).read())
 
+    return raw_bytes, suggested_name
+
+
+@bot.command(name="addmj", aliases=["addemoji", "إضافة_إيموجي"])
+@commands.guild_only()
+@is_high_staff_check()
+async def add_custom_emoji_command(ctx: commands.Context, *, args: str = None) -> None:
+    raw_arg = (args or "").strip()
+    raw_bytes, suggested_name = await _extract_media_from_context(ctx, raw_arg)
+
     if raw_bytes is None:
-        await ctx.send("أرسل صورة أو GIF أو إيموجي أو ستيكر أو رابط مع الأمر `-addmj [الاسم]` (أو رد على رسالة فيها صورة/إيموجي/ستيكر).")
+        await ctx.send("أرسل صورة أو صورة متحركة أو إيموجي أو رابط مع الأمر `-addmj [الاسم]` (أو رد على رسالة فيها صورة/إيموجي).")
         return
 
     name_candidate = raw_arg
@@ -2190,7 +2261,7 @@ async def add_custom_emoji_command(ctx: commands.Context, *, args: str = None) -
         name_candidate = re.sub(r"https?://\S+", "", name_candidate)
         name_candidate = re.sub(r"<a?:[A-Za-z0-9_]+:\d+>", "", name_candidate).strip()
 
-    final_name = _sanitize_emoji_name(name_candidate or suggested_name or "sudanship_em")
+    final_name = _sanitize_asset_name(name_candidate or suggested_name or "sudanship_em", "emoji")
 
     try:
         img_bytes, _ = _prepare_emoji_bytes(raw_bytes, prefer_animated=True)
@@ -2212,6 +2283,43 @@ async def add_custom_emoji_command(ctx: commands.Context, *, args: str = None) -
         await ctx.send("ليس لدى البوت صلاحية Manage Emojis and Stickers.")
     except Exception as exc:
         await ctx.send(f"تعذر تجهيز أو رفع الإيموجي: {exc}")
+
+
+@bot.command(name="addst", aliases=["addsticker", "إضافة_ستيكر"])
+@commands.guild_only()
+@is_high_staff_check()
+async def add_custom_sticker_command(ctx: commands.Context, *, args: str = None) -> None:
+    raw_arg = (args or "").strip()
+    raw_bytes, suggested_name = await _extract_media_from_context(ctx, raw_arg)
+
+    if raw_bytes is None:
+        await ctx.send("أرسل صورة أو صورة متحركة أو ستيكر أو رابط مع الأمر `-addst [الاسم]` (أو رد على رسالة فيها صورة/ستيكر).")
+        return
+
+    name_candidate = raw_arg
+    if name_candidate:
+        name_candidate = re.sub(r"https?://\S+", "", name_candidate)
+        name_candidate = re.sub(r"<a?:[A-Za-z0-9_]+:\d+>", "", name_candidate).strip()
+
+    sticker_name = (name_candidate or suggested_name or "sudanship_sticker").strip()[:30]
+    if len(sticker_name) < 2:
+        sticker_name = f"sticker_{random.randint(100, 999)}"
+    safe_base = _sanitize_asset_name(sticker_name, "sticker")
+
+    try:
+        sticker_file, _ = _prepare_sticker_file(raw_bytes, safe_base)
+        created = await ctx.guild.create_sticker(
+            name=sticker_name,
+            description=f"ستيكر {sticker_name}",
+            emoji="⭐",
+            file=sticker_file,
+            reason=f"إضافة ستيكر بواسطة {ctx.author}",
+        )
+        await ctx.send(f"تم إضافة الستيكر **`{created.name}`** إلى السيرفر بنجاح.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Manage Emojis and Stickers.")
+    except Exception as exc:
+        await ctx.send(f"تعذر تجهيز أو رفع الستيكر: {exc}")
 
 
 @bot.command(name="نقل", aliases=["transfer", "move_role"])
@@ -2306,9 +2414,14 @@ async def transfer_members_roles_command(ctx: commands.Context, *, raw_args: str
 @is_high_staff_check()
 async def staff_monitoring_command(ctx: commands.Context, member: discord.Member = None) -> None:
     guild = ctx.guild
+    current_mgmt = _sync_management_roster_and_records(guild)
     week_key = get_saturday_week_key(guild.id)
 
     if member is not None:
+        if not has_management_role(member):
+            await ctx.send(f"العضو {member.mention} لا يملك رول `{MANAGEMENT_ROLE_NAME}` حالياً.")
+            return
+
         target_member = member
         rec = get_weekly_mgmt_record(guild.id, target_member.id)
         live_extra_mins = 0
@@ -2339,24 +2452,19 @@ async def staff_monitoring_command(ctx: commands.Context, member: discord.Member
             offset = (py_wd - 5) % 7
             d_str = (sat_local + datetime.timedelta(days=offset)).date().isoformat()
             d_info = days_map.get(d_str, {})
-            has_att = bool(d_info.get("attended")) or (
-                int(d_info.get("voice_joins", 0)) > 0
-                or int(d_info.get("reactions", 0)) > 0
-                or int(d_info.get("messages", 0)) > 0
-                or int(d_info.get("server_minutes", 0)) > 0
-            )
-            mark = "✅" if has_att else "❌"
-            day_lines.append(f"**{label_ar}:** {mark}")
+            present_day = bool(d_info.get("tasks_completed"))
+            mark = ".ح" if present_day else ".غ"
+            day_lines.append(f"**{label_ar}:** `{mark}`")
 
-        attendance_done = bool(today_rec.get("attended")) or (guild.id, target_member.id) in active_admin_duties
-        attendance_status = "✅ تم تسجيل الحضور" if attendance_done else "❌ لم يتم تسجيل الحضور"
+        attendance_done = _is_mgmt_present_today(guild, target_member.id)
+        attendance_status = "`.ح` (مكتمل المهام)" if attendance_done else "`.غ` (لم يتم إتمام المهام)"
         pts = get_total_user_points(guild.id, target_member.id)
 
         embed = discord.Embed(
             title=f"رقابة الإداري — {target_member.display_name}",
             description=(
                 f"**العضو:** {target_member.mention}\n"
-                f"**تسجيل الحضور (مرتبط بلوق الإدارة):** {attendance_status}\n"
+                f"**الحالة اليوم:** {attendance_status}\n"
                 f"**النقاط:** `{pts}` نقطة\n\n"
                 f"**سجل الأسبوع (من السبت {week_key}):**\n"
                 + " • ".join(day_lines)
@@ -2383,23 +2491,22 @@ async def staff_monitoring_command(ctx: commands.Context, member: discord.Member
             ),
             inline=True,
         )
-        embed.set_footer(text="يتصفر اليومي تلقائياً كل يوم والأسبوعي كل يوم سبت")
+        embed.set_footer(text="يتم التحديث كل 10 دقائق والتصفير الأسبوعي يوم السبت")
         await ctx.send(embed=embed)
         return
 
-    staff_list = [m for m in guild.members if not m.bot and has_management_role(m)]
-    if not staff_list:
+    if not current_mgmt:
         await ctx.send(f"لا يوجد أعضاء برول `{MANAGEMENT_ROLE_NAME}` حالياً.")
         return
 
     blocks = []
-    for m in staff_list[:12]:
+    for m in current_mgmt[:12]:
         rec = get_weekly_mgmt_record(guild.id, m.id)
         today_rec = rec.get("today", _empty_day_record())
-        att_mark = "✅" if (bool(today_rec.get("attended")) or (guild.id, m.id) in active_admin_duties) else "❌"
+        att_mark = "`.ح`" if _is_mgmt_present_today(guild, m.id) else "`.غ`"
         pts = get_total_user_points(guild.id, m.id)
         blocks.append(
-            f"**{m.mention}** | حضور اليوم: {att_mark} | النقاط: `{pts}`\n"
+            f"**{m.mention}** | الحالة اليوم: {att_mark} | النقاط: `{pts}`\n"
             f"• اليوم: فويس `{today_rec.get('voice_joins', 0)}` دخول (`{today_rec.get('voice_minutes', 0)}` د) • رياكت `{today_rec.get('reactions', 0)}` • رسائل `{today_rec.get('messages', 0)}`\n"
             f"• الأسبوع: فويس `{rec.get('voice_joins', 0)}` دخول (`{rec.get('voice_minutes', 0)}` د) • رياكت `{rec.get('reactions', 0)}` • رسائل `{rec.get('messages', 0)}`"
         )
@@ -2410,7 +2517,7 @@ async def staff_monitoring_command(ctx: commands.Context, member: discord.Member
         color=discord.Color.blurple(),
         timestamp=discord.utils.utcnow(),
     )
-    embed.set_footer(text="يتصفر كل يوم سبت — استخدم -رقابة @عضو لتفاصيل الأيام من السبت للجمعة")
+    embed.set_footer(text="يتصفر كل يوم سبت ويُحدث كل 10 دقائق")
     await ctx.send(embed=embed)
 
 
@@ -2420,7 +2527,7 @@ async def staff_monitoring_command(ctx: commands.Context, member: discord.Member
 async def management_roster_list_command(ctx: commands.Context) -> None:
     guild = ctx.guild
     week_key = get_saturday_week_key(guild.id)
-    mgmt_members = [m for m in guild.members if not m.bot and has_management_role(m)]
+    mgmt_members = _sync_management_roster_and_records(guild)
 
     if not mgmt_members:
         await ctx.send(f"لا يوجد أعضاء يملكون رول `{MANAGEMENT_ROLE_NAME}` حالياً.")
@@ -2430,11 +2537,11 @@ async def management_roster_list_command(ctx: commands.Context) -> None:
     for idx, m in enumerate(mgmt_members, start=1):
         rec = get_weekly_mgmt_record(guild.id, m.id)
         today_rec = rec.get("today", _empty_day_record())
-        att_mark = "✅" if (bool(today_rec.get("attended")) or (guild.id, m.id) in active_admin_duties) else "❌"
+        att_mark = "`.ح`" if _is_mgmt_present_today(guild, m.id) else "`.غ`"
         pts = get_total_user_points(guild.id, m.id)
         sections.append(
             f"**{idx}. {m.mention}** (`{m.display_name}`)\n"
-            f"• الحضور اليوم: {att_mark} | النقاط: **`{pts}`**\n"
+            f"• الحالة اليوم: {att_mark} | النقاط: **`{pts}`**\n"
             f"• دخول الفويس: اليوم `{today_rec.get('voice_joins', 0)}` (`{today_rec.get('voice_minutes', 0)}` د) | الأسبوع `{rec.get('voice_joins', 0)}` (`{rec.get('voice_minutes', 0)}` د)\n"
             f"• الرياكتات: اليوم `{today_rec.get('reactions', 0)}` | الأسبوع `{rec.get('reactions', 0)}`"
         )
@@ -2445,7 +2552,7 @@ async def management_roster_list_command(ctx: commands.Context) -> None:
         color=discord.Color.gold(),
         timestamp=discord.utils.utcnow(),
     )
-    embed.set_footer(text="التصفير الأسبوعي يتم كل يوم سبت")
+    embed.set_footer(text="تحديث تلقائي كل 10 دقائق والتصفير الأسبوعي يوم السبت")
     await ctx.send(embed=embed)
 
 
@@ -3050,7 +3157,8 @@ async def commands_part_two(ctx: commands.Context) -> None:
     part_two_a = (
         "**الجزء الثاني — الإدارة العليا (اللوحات، التقارير، الرولات):**\n"
         "• `log 1` إلى `log 6` — تعيين قنوات اللوق يدوياً\n"
-        "• `-addmj` — رفع صورة أو GIF أو إيموجي أو ستيكر للسيرفر\n"
+        "• `-addmj` — رفع صورة أو صورة متحركة كإيموجي للسيرفر\n"
+        "• `-addst` — رفع صورة أو صورة متحركة أو ستيكر كستيكر للسيرفر\n"
         "• `-نقل` — نقل عضو أو عدة أعضاء بين الرولات (مثل `.t` إلى `.C`)\n"
         "• `-لوحة_زاجل` — إنشاء لوحة زاجل واعتراف السرية\n"
         "• `-لوحة_الادارة` — إنشاء لوحة تحكم الإدارة والدوام\n"
@@ -3058,8 +3166,8 @@ async def commands_part_two(ctx: commands.Context) -> None:
         "• `-تقرير` — عرض تقرير السيرفر وتحديثه كل 10 دقائق\n"
         "• `-ايقاف_التقرير` — إيقاف التحديث التلقائي للتقرير\n"
         "• `-لوق_رقابة` — عرض قناة رقابة الإدارة الأسبوعية\n"
-        "• `-رقابة` — عرض رقابة الإداري وأيام الأسبوع من السبت للجمعة\n"
-        "• `-لسته` — عرض قائمة أعضاء management مع الفواصل والنقاط\n"
+        "• `-رقابة` — عرض رقابة الإداري وأيام الأسبوع (.ح / .غ)\n"
+        "• `-لسته` — عرض قائمة أعضاء management المحدثة كل 10 دقائق\n"
         "• `-منطقة_زمنية` — عرض أو تغيير المنطقة الزمنية للسيرفر\n"
         "• `-اعلان` — معاينة وبث إعلان خاص للأعضاء مع البنر\n"
         "• `-فحص` — فحص حالة البوت وسرعة الاستجابة والأعضاء\n"
