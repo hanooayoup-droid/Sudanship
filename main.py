@@ -37,6 +37,8 @@ SERVER_REPORT_LOG_CHANNEL_NAME = "لوق-التقرير"
 STAFF_MONITORING_CHANNEL_NAME = "رقابة-الإدارة"
 DEFAULT_TIMEZONE = "Africa/Khartoum"
 
+IMAGE_URL_PATTERN = re.compile(r"(https?://\S+\.(?:png|jpe?g|webp|gif)(?:\?\S*)?)", re.IGNORECASE)
+
 LOG_SLOT_DEFINITIONS = {
     1: ("تحذيرات", WARNINGS_CHANNEL_NAME),
     2: ("طلبات-الادارة", ADMIN_REQUESTS_CHANNEL_NAME),
@@ -703,27 +705,93 @@ async def _find_member_smart(guild: discord.Guild, query: str):
     return None
 
 
+def _extract_image_from_message(msg: discord.Message):
+    for att in msg.attachments:
+        if (att.content_type and att.content_type.startswith("image/")) or att.filename.lower().endswith(
+            (".png", ".jpg", ".jpeg", ".webp", ".gif")
+        ):
+            return att, None
+    if msg.content:
+        match = IMAGE_URL_PATTERN.search(msg.content)
+        if match:
+            return None, match.group(1).strip("<>")
+    return None, None
+
+
+async def _wait_for_photo_message(
+    interaction: discord.Interaction,
+    timeout: float = 90.0,
+):
+    if interaction.channel is None or not isinstance(interaction.channel, discord.abc.Messageable):
+        return None, None
+
+    def _check(m: discord.Message) -> bool:
+        if m.author.id != interaction.user.id or m.channel.id != interaction.channel.id:
+            return False
+        att, url = _extract_image_from_message(m)
+        return att is not None or url is not None
+
+    try:
+        msg = await bot.wait_for("message", check=_check, timeout=timeout)
+    except asyncio.TimeoutError:
+        return None, None
+
+    att, img_url = _extract_image_from_message(msg)
+    discord_file = None
+    resolved_url = img_url
+
+    if att is not None:
+        try:
+            raw_bytes = await att.read()
+            safe_name = att.filename or "photo.png"
+            discord_file = discord.File(io.BytesIO(raw_bytes), filename=safe_name)
+            resolved_url = f"attachment://{safe_name}"
+        except Exception:
+            discord_file = None
+
+    try:
+        await msg.delete()
+    except discord.HTTPException:
+        pass
+
+    return discord_file, resolved_url
+
+
 async def _log_zajel_or_confession(
     guild: discord.Guild,
     kind_label: str,
     sender: discord.Member,
     recipient: discord.Member,
-    body_text: str,
+    body_text: str = "",
+    image_url: str = None,
+    discord_file: discord.File = None,
 ) -> None:
     log_ch = get_manual_log_channel(guild, 6)
     if log_ch is None:
         return
-    clean_body = _format_clean_body(body_text)
+    clean_body = _format_clean_body(body_text) if body_text and body_text.strip() else "صورة مرسلة"
     embed = discord.Embed(
         title=f"لوق {kind_label} جديد",
         description=f"## {clean_body}",
-        color=discord.Color.blurple() if kind_label == "زاجل" else discord.Color.purple(),
+        color=(
+            discord.Color.blurple()
+            if kind_label == "زاجل"
+            else (discord.Color.teal() if kind_label == "صورة زاجل" else discord.Color.purple())
+        ),
         timestamp=discord.utils.utcnow(),
     )
     embed.add_field(name="المرسل", value=f"{sender.mention} (`{sender.id}`)", inline=True)
     embed.add_field(name="المستلم", value=f"{recipient.mention} (`{recipient.id}`)", inline=True)
+    if image_url:
+        embed.set_image(url=image_url)
     try:
-        await log_ch.send(embed=embed)
+        if discord_file is not None:
+            raw_bytes = discord_file.fp.getvalue()
+            discord_file.fp.seek(0)
+            log_file = discord.File(io.BytesIO(raw_bytes), filename=discord_file.filename)
+            await log_ch.send(embed=embed, file=log_file)
+        else:
+            await log_ch.send(embed=embed)
     except discord.Forbidden:
         pass
 
@@ -862,6 +930,96 @@ class ZajelIncomingMessageView(discord.ui.View):
         )
 
 
+class ZajelPhotoRecipientModal(discord.ui.Modal, title="إرسال صورة عبر زاجل"):
+    recipient_input = discord.ui.TextInput(
+        label="المستلم (منشن أو ID أو اسم أو يوزر)",
+        placeholder="مثال: @username أو 123456789012345678 أو الاسم",
+        required=True,
+        max_length=100,
+    )
+    caption_input = discord.ui.TextInput(
+        label="تعليق مع الصورة (اختياري)",
+        style=discord.TextStyle.paragraph,
+        placeholder="اكتب تعليقاً أو اتركه فارغاً...",
+        required=False,
+        max_length=1000,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await interaction.response.send_message("يجب استخدام هذه اللوحة داخل السيرفر.", ephemeral=True)
+            return
+
+        if interaction.channel is not None:
+            zajel_panel_channels[(guild.id, interaction.user.id)] = interaction.channel.id
+
+        target = await _find_member_smart(guild, self.recipient_input.value)
+        if target is None or target.bot:
+            await interaction.response.send_message("لم يتم العثور على العضو المحدد في السيرفر.", ephemeral=True)
+            return
+
+        caption_txt = (self.caption_input.value or "").strip()
+
+        await interaction.response.send_message(
+            f"اختر صورتك من المعرض وأرسلها هنا في القناة خلال 90 ثانية لإرسالها إلى {target.mention} (وسيتم حذفها من الشات فوراً بعد الإرسال).",
+            ephemeral=True,
+        )
+
+        discord_file, image_url = await _wait_for_photo_message(interaction, timeout=90.0)
+        if discord_file is None and not image_url:
+            await interaction.followup.send("انتهى الوقت ولم يتم استلام صورة.", ephemeral=True)
+            return
+
+        clean_caption = _format_clean_body(caption_txt) if caption_txt else "وصلك صورة عبر زاجل 🤍"
+        dm_embed = discord.Embed(
+            description=f"## {clean_caption}",
+            color=discord.Color.dark_theme(),
+            timestamp=discord.utils.utcnow(),
+        )
+        if image_url:
+            dm_embed.set_image(url=image_url)
+
+        try:
+            if discord_file is not None:
+                discord_file.fp.seek(0)
+                await target.send(
+                    content="وصلك صورة من عضو 🤍",
+                    embed=dm_embed,
+                    file=discord_file,
+                    view=ZajelIncomingMessageView(
+                        guild_id=guild.id,
+                        original_sender_id=interaction.user.id,
+                        kind_label="صورة زاجل",
+                    ),
+                )
+            else:
+                await target.send(
+                    content="وصلك صورة من عضو 🤍",
+                    embed=dm_embed,
+                    view=ZajelIncomingMessageView(
+                        guild_id=guild.id,
+                        original_sender_id=interaction.user.id,
+                        kind_label="صورة زاجل",
+                    ),
+                )
+
+            if isinstance(interaction.user, discord.Member):
+                await _log_zajel_or_confession(
+                    guild=guild,
+                    kind_label="صورة زاجل",
+                    sender=interaction.user,
+                    recipient=target,
+                    body_text=caption_txt or "صورة مرفقة",
+                    image_url=image_url,
+                    discord_file=discord_file,
+                )
+
+            await interaction.followup.send("تم إرسال الصورة بنجاح.", ephemeral=True)
+        except (discord.Forbidden, discord.HTTPException):
+            await interaction.followup.send("حسابه مغلق خاص ولا يمكن إرسال الصورة له.", ephemeral=True)
+
+
 class ZajelSendModal(discord.ui.Modal):
     recipient_input = discord.ui.TextInput(
         label="المستلم (منشن أو ID أو اسم أو يوزر)",
@@ -942,6 +1100,12 @@ class ZajelPanelView(discord.ui.View):
         if interaction.guild is not None and interaction.channel is not None:
             zajel_panel_channels[(interaction.guild.id, interaction.user.id)] = interaction.channel.id
         await interaction.response.send_modal(ZajelSendModal(kind_label="زاجل", prompt_prefix="وصلك زاجل من عضو 🤍"))
+
+    @discord.ui.button(label="ارسال صورة", style=discord.ButtonStyle.secondary, custom_id="sudanship_zajel_photo_btn")
+    async def open_photo_modal(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.guild is not None and interaction.channel is not None:
+            zajel_panel_channels[(interaction.guild.id, interaction.user.id)] = interaction.channel.id
+        await interaction.response.send_modal(ZajelPhotoRecipientModal())
 
     @discord.ui.button(label="ارسال اعتراف", style=discord.ButtonStyle.secondary, custom_id="sudanship_confession_send_btn")
     async def open_confession_modal(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -3217,7 +3381,7 @@ async def commands_part_two(ctx: commands.Context) -> None:
         "• `-addmj` — رفع صورة أو صورة متحركة كإيموجي للسيرفر\n"
         "• `-addst` — رفع صورة أو صورة متحركة أو ستيكر كستيكر للسيرفر\n"
         "• `-نقل` — نقل عضو أو عدة أعضاء بين الرولات (مثل `.t` إلى `.C`)\n"
-        "• `-لوحة_زاجل` — إنشاء لوحة زاجل واعتراف السرية\n"
+        "• `-لوحة_زاجل` — إنشاء لوحة زاجل واعتراف وإرسال صورة\n"
         "• `-لوحة_الادارة` — إنشاء لوحة تحكم الإدارة والدوام\n"
         "• `-نشر` — نشر رسالة أو صورة في قناة مثل news أو events\n"
         "• `-تقرير` — عرض تقرير السيرفر وتحديثه كل 10 دقائق\n"
