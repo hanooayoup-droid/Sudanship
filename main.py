@@ -37,10 +37,8 @@ SERVER_REPORT_LOG_CHANNEL_NAME = "لوق-التقرير"
 STAFF_MONITORING_CHANNEL_NAME = "رقابة-الإدارة"
 DEFAULT_TIMEZONE = "Africa/Khartoum"
 
-# ضع هنا اسم ملف البنر المرفوع في نفس مستودع GitHub أو رابطه المباشر (RAW)
-# مثال محلي داخل المستودع: "zajil_banner.jpg"
-# أو رابط خام: "https://raw.githubusercontent.com/USERNAME/REPO/main/zajil_banner.jpg"
-ZAJIL_BANNER_SOURCE = "zajil_banner.jpg"
+# اسم ملف البنر المرفوع في مستودع GitHub
+ZAJIL_BANNER_SOURCE = "zajil-banner.png.jpg"
 
 IMAGE_URL_PATTERN = re.compile(r"(https?://\S+\.(?:png|jpe?g|webp|gif)(?:\?\S*)?)", re.IGNORECASE)
 
