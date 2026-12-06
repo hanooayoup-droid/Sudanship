@@ -20,7 +20,6 @@ load_dotenv()
 TOKEN_ENV_VAR = "TOKEN"
 ALLOWED_ROLE_NAME = "high staff"
 MANAGEMENT_ROLE_NAME = "management"
-MEMBER_ROLE_NAME = "membar"
 JAIL_CHANNEL_NAME = "jail-chat"
 JAIL_ROLE_NAME = "jail"
 JAILED_ROLES_FILE = "jailed_roles.json"
@@ -278,6 +277,57 @@ def _empty_day_record() -> dict:
     }
 
 
+def _normalize_role_key(name: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9\u0600-\u06FF]+", "", (name or "").strip().lower())
+    return cleaned
+
+
+def _find_existing_role_smart(guild: discord.Guild, query_name: str):
+    if not query_name:
+        return None
+    raw = query_name.strip()
+    if raw.startswith("<@&") and raw.endswith(">"):
+        rid = raw[3:-1].strip()
+        if rid.isdigit():
+            r = guild.get_role(int(rid))
+            if r:
+                return r
+    if raw.isdigit():
+        r = guild.get_role(int(raw))
+        if r:
+            return r
+
+    for r in guild.roles:
+        if r.name.strip().lower() == raw.lower():
+            return r
+
+    q_norm = _normalize_role_key(raw)
+    if not q_norm:
+        return None
+
+    alias_map = {
+        "member": ["member", "membar", "members", "مמבר", "ممبر", "عضو"],
+        "membar": ["membar", "member", "members", "مמבר", "ممبر"],
+        "sticker": ["sticker", "stickers", "ستيكر", "ملصق"],
+        "pic": ["pic", "pics", "picture", "photo", "صور", "صورة"],
+        "soundboard": ["soundboard", "soundbord", "sound", "sb", "ساوندبورد", "صوتيات"],
+        "soundbord": ["soundbord", "soundboard", "sound", "sb", "ساوندبورد"],
+    }
+
+    candidates = alias_map.get(q_norm, [q_norm])
+    for r in guild.roles:
+        r_norm = _normalize_role_key(r.name)
+        if r_norm in candidates:
+            return r
+
+    for r in guild.roles:
+        r_norm = _normalize_role_key(r.name)
+        if any(c in r_norm or r_norm in c for c in candidates if len(c) >= 2):
+            return r
+
+    return None
+
+
 def _get_staff_guild_state(guild_id: int) -> dict:
     guilds_map = staff_system_store.setdefault("guilds", {})
     st = guilds_map.get(str(guild_id))
@@ -288,6 +338,7 @@ def _get_staff_guild_state(guild_id: int) -> dict:
             "last_sunday_reset_key": "",
             "board_channel_id": None,
             "board_message_id": None,
+            "point_channel_id": None,
             "weekly_reset_channel_id": None,
             "leave_decision_channel_id": None,
             "points": {},
@@ -299,6 +350,7 @@ def _get_staff_guild_state(guild_id: int) -> dict:
     st.setdefault("last_sunday_reset_key", "")
     st.setdefault("board_channel_id", None)
     st.setdefault("board_message_id", None)
+    st.setdefault("point_channel_id", None)
     st.setdefault("weekly_reset_channel_id", None)
     st.setdefault("leave_decision_channel_id", None)
     st.setdefault("points", {})
@@ -307,15 +359,20 @@ def _get_staff_guild_state(guild_id: int) -> dict:
 
 
 def _add_staff_leaderboard_points(guild: discord.Guild, member_id: int, delta_pts: int) -> int:
-    if delta_pts == 0:
-        st = _get_staff_guild_state(guild.id)
-        return int(st["points"].get(str(member_id), 0))
     st = _get_staff_guild_state(guild.id)
     cur = int(st["points"].get(str(member_id), 0))
-    new_val = max(0, cur + int(delta_pts))
+    new_val = cur + int(delta_pts)
     st["points"][str(member_id)] = new_val
     save_staff_system_data(staff_system_store)
     return new_val
+
+
+def _set_staff_leaderboard_points(guild: discord.Guild, member_id: int, exact_pts: int) -> int:
+    st = _get_staff_guild_state(guild.id)
+    val = int(exact_pts)
+    st["points"][str(member_id)] = val
+    save_staff_system_data(staff_system_store)
+    return val
 
 
 def _get_staff_leaderboard_points(guild_id: int, member_id: int) -> int:
@@ -366,10 +423,7 @@ async def _promote_eligible_staff_members(guild: discord.Guild) -> list:
         new_label, _ = STAFF_RANK_TIERS[target_idx]
         new_role = _find_staff_rank_role(guild, new_label)
         if new_role is None:
-            try:
-                new_role = await guild.create_role(name=new_label, reason="ترقية تلقائية لرتب الإدارة")
-            except discord.Forbidden:
-                continue
+            continue
 
         if new_role >= guild.me.top_role:
             continue
@@ -384,7 +438,7 @@ async def _promote_eligible_staff_members(guild: discord.Guild) -> list:
                 await m.remove_roles(*old_rank_roles, reason="ترقية إدارية تلقائية كل 3 أسابيع")
             if new_role not in m.roles:
                 await m.add_roles(new_role, reason="ترقية إدارية تلقائية كل 3 أسابيع")
-            promoted_summary.append(f"{m.mention} → **{new_role.mention}**")
+            promoted_summary.append(f"{m.mention} → {new_role.mention}")
         except discord.Forbidden:
             continue
 
@@ -404,12 +458,11 @@ def _build_live_staff_panel_embed(guild: discord.Guild) -> discord.Embed:
 
     desc_body = "\n".join(lines) if lines else "لا يوجد أعضاء برول management حالياً."
     legend_line = "td1 rpd2 inv2 ev10 ad3 cd4 ed3 rct1 - صوت ساعة=2"
-    embed = discord.Embed(
+    return discord.Embed(
         title=f"🏆 LIVE STAFF PANEL - الأسبوع {week_num}",
         description=f"{desc_body}\n\n{legend_line}",
         color=discord.Color.dark_theme(),
     )
-    return embed
 
 
 async def refresh_live_staff_panel(guild: discord.Guild) -> None:
@@ -453,14 +506,11 @@ def _build_week_snapshot_rows(guild: discord.Guild, week_num: int) -> list:
         rank_idx = _get_member_staff_rank_index(m)
         if rank_idx is None:
             rank_idx = 0
-        rank_label, req_pts = STAFF_RANK_TIERS[min(rank_idx, len(STAFF_RANK_TIERS) - 1)]
+        _, req_pts = STAFF_RANK_TIERS[min(rank_idx, len(STAFF_RANK_TIERS) - 1)]
         passed = pts >= req_pts
         rows.append({
             "user_id": m.id,
-            "display_name": m.display_name,
             "points": pts,
-            "rank_label": rank_label,
-            "req_pts": req_pts,
             "passed": passed,
         })
     return rows
@@ -473,22 +523,18 @@ def _format_week_report_embeds(guild: discord.Guild, week_num: int, mention_all_
 
     if not rows:
         emb = discord.Embed(
-            title=f"نقاط الأسبوع {week_num}",
+            title=f"قائمة ترقيات الإدارة - الأسبوع {week_num}",
             description="لا توجد بيانات مسجلة لهذا الأسبوع.",
-            color=discord.Color.gold(),
-            timestamp=discord.utils.utcnow(),
+            color=discord.Color.dark_theme(),
         )
         return mentions_header, [emb]
 
     lines = []
     for idx, r in enumerate(rows, start=1):
         uid = int(r.get("user_id", 0))
-        dname = str(r.get("display_name", uid))
         pts = int(r.get("points", 0))
-        r_lbl = str(r.get("rank_label", "t."))
-        req_p = int(r.get("req_pts", 30))
         mark_emoji = "✅" if r.get("passed") else "❌"
-        lines.append(f"**{idx}.** <@{uid}> (**{dname}**) — **{pts}** نقطة | رتبة `{r_lbl}` ({req_p}) {mark_emoji}")
+        lines.append(f"{idx}. <@{uid}> - {pts} {mark_emoji}")
 
     chunks = []
     cur = []
@@ -507,13 +553,16 @@ def _format_week_report_embeds(guild: discord.Guild, week_num: int, mention_all_
 
     embeds = []
     for i, c_txt in enumerate(chunks, start=1):
-        t_str = f"نقاط الأسبوع {week_num}" if len(chunks) == 1 else f"نقاط الأسبوع {week_num} ({i}/{len(chunks)})"
+        t_str = (
+            f"قائمة ترقيات الإدارة - الأسبوع {week_num}"
+            if len(chunks) == 1
+            else f"قائمة ترقيات الإدارة - الأسبوع {week_num} ({i}/{len(chunks)})"
+        )
         embeds.append(
             discord.Embed(
                 title=t_str,
                 description=c_txt,
-                color=discord.Color.gold(),
-                timestamp=discord.utils.utcnow(),
+                color=discord.Color.dark_theme(),
             )
         )
     return mentions_header, embeds
@@ -580,17 +629,38 @@ async def perform_weekly_sunday_reset(guild: discord.Guild, force: bool = False)
     return True
 
 
-def parse_staff_point_tokens(content: str) -> int:
+def parse_staff_point_tokens(content: str) -> tuple:
     text = (content or "").strip().lower()
     if not text:
-        return 0
+        return None, False
 
+    raw_tokens = [tok for tok in re.split(r"[\s,،/]+", text) if tok]
+    if not raw_tokens:
+        return None, False
+
+    valid_codes = {"td", "rpd", "inv", "ev", "ad", "cd", "ed", "rct"}
     total_pts = 0
-    tokens = re.findall(r"([a-z]+)\s*(\d*)", text)
-    for code, num_str in tokens:
-        count = int(num_str) if num_str.isdigit() else 1
-        if count <= 0:
+    matched_any = False
+
+    for tok in raw_tokens:
+        m = re.fullmatch(r"([a-z]+)\s*(\d+)", tok)
+        if not m:
+            if tok in valid_codes:
+                return 0, False
+            m_prefix = re.match(r"^([a-z]+)(.*)$", tok)
+            if m_prefix and m_prefix.group(1) in valid_codes:
+                return 0, False
             continue
+
+        code, num_str = m.group(1), m.group(2)
+        if code not in valid_codes:
+            continue
+
+        matched_any = True
+        count = int(num_str)
+        if count <= 0:
+            return 0, False
+
         if code == "td":
             total_pts += count * 1
         elif code == "rpd":
@@ -608,7 +678,9 @@ def parse_staff_point_tokens(content: str) -> int:
         elif code == "rct":
             total_pts += count * 1
 
-    return total_pts
+    if not matched_any:
+        return None, False
+    return total_pts, True
 
 
 def get_weekly_mgmt_record(guild_id: int, member_id: int) -> dict:
@@ -1486,6 +1558,11 @@ class FireStaffMemberView(discord.ui.View):
             await interaction.response.edit_message(view=self)
         except discord.HTTPException:
             pass
+        if interaction.channel is not None:
+            try:
+                await interaction.channel.send("تم الفصل")
+            except discord.Forbidden:
+                pass
 
 
 class LeaveRequestDecisionView(discord.ui.View):
@@ -2066,35 +2143,12 @@ def _extract_role_from_args(ctx: commands.Context, raw_text: str):
     if cleaned.isdigit():
         return ctx.guild.get_role(int(cleaned))
     if cleaned:
-        return discord.utils.find(lambda r: r.name.lower() == cleaned.lower(), ctx.guild.roles)
+        return _find_existing_role_smart(ctx.guild, cleaned)
     return None
 
 
 def _find_role_smart(guild: discord.Guild, token: str):
-    raw = (token or "").strip()
-    if not raw:
-        return None
-    if raw.startswith("<@&") and raw.endswith(">"):
-        rid = raw[3:-1].strip()
-        if rid.isdigit():
-            return guild.get_role(int(rid))
-    if raw.isdigit():
-        return guild.get_role(int(raw))
-
-    for r in guild.roles:
-        if r.name == raw:
-            return r
-
-    lower_raw = raw.lower()
-    for r in guild.roles:
-        if r.name.strip().lower() == lower_raw:
-            return r
-
-    for r in guild.roles:
-        if r.name.strip().lower().startswith(lower_raw):
-            return r
-
-    return None
+    return _find_existing_role_smart(guild, token)
 
 
 def _extract_text_channel_from_text(ctx: commands.Context, raw_text: str):
@@ -2369,19 +2423,13 @@ async def _process_overdue_admin_reports(guild: discord.Guild, now: datetime.dat
 
 
 async def _execute_fire_staff_member(guild: discord.Guild, target: discord.Member, actor: discord.abc.User) -> None:
-    member_role = discord.utils.find(lambda r: r.name.strip().lower() == MEMBER_ROLE_NAME.lower(), guild.roles)
-    if member_role is None:
-        try:
-            member_role = await guild.create_role(name=MEMBER_ROLE_NAME, reason="إنشاء رول membar لعضو مفصول من الإدارة")
-        except discord.Forbidden:
-            member_role = None
-
+    member_role = _find_existing_role_smart(guild, "member")
     removable = [r for r in target.roles if not r.is_default() and r < guild.me.top_role]
     try:
         if removable:
             await target.remove_roles(*removable, reason=f"فصل من الإدارة بواسطة {actor}")
         if member_role is not None and member_role < guild.me.top_role and member_role not in target.roles:
-            await target.add_roles(member_role, reason=f"منح رول membar بعد الفصل بواسطة {actor}")
+            await target.add_roles(member_role, reason=f"منح رول member بعد الفصل بواسطة {actor}")
     except discord.Forbidden:
         pass
 
@@ -2475,17 +2523,6 @@ async def admin_duty_monitor_task() -> None:
 
 @admin_duty_monitor_task.before_loop
 async def before_admin_duty_monitor() -> None:
-    await bot.wait_until_ready()
-
-
-@tasks.loop(seconds=30)
-async def live_staff_panel_task() -> None:
-    for guild in bot.guilds:
-        await refresh_live_staff_panel(guild)
-
-
-@live_staff_panel_task.before_loop
-async def before_live_staff_panel_task() -> None:
     await bot.wait_until_ready()
 
 
@@ -2595,8 +2632,6 @@ async def on_ready() -> None:
         disappearance_radar_task.start()
     if not admin_duty_monitor_task.is_running():
         admin_duty_monitor_task.start()
-    if not live_staff_panel_task.is_running():
-        live_staff_panel_task.start()
     if not roster_and_report_refresh_task.is_running():
         roster_and_report_refresh_task.start()
     if not reminders_monitor_task.is_running():
@@ -2710,12 +2745,25 @@ async def on_message(message: discord.Message) -> None:
 
         if isinstance(message.channel, discord.TextChannel):
             channel_message_counts[(gid, message.channel.id)] += 1
+            st = _get_staff_guild_state(gid)
+            configured_point_ch = st.get("point_channel_id")
             ch_name_clean = message.channel.name.strip().lower().replace(" ", "")
-            is_staff_point_channel = ("staff•point" in ch_name_clean) or ("staff·point" in ch_name_clean) or (ch_name_clean == "staffpoint")
+            is_staff_point_channel = (
+                (configured_point_ch is not None and int(configured_point_ch) == message.channel.id)
+                or ("staff•point" in ch_name_clean)
+                or ("staff·point" in ch_name_clean)
+                or (ch_name_clean == "staffpoint")
+            )
 
             if is_staff_point_channel and isinstance(message.author, discord.Member) and has_management_role(message.author):
-                pts_earned = parse_staff_point_tokens(raw_strip)
-                if pts_earned > 0:
+                pts_earned, is_valid_token = parse_staff_point_tokens(raw_strip)
+                if pts_earned is not None:
+                    if not is_valid_token:
+                        try:
+                            await message.add_reaction("❌")
+                        except discord.HTTPException:
+                            pass
+                        return
                     if not _is_mgmt_present_today(message.guild, uid):
                         await message.channel.send(f"{message.author.mention} لم تسجل حضورك في #staff • management")
                         return
@@ -2831,6 +2879,38 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
         await _check_and_complete_admin_duty(member.guild, member.id)
 
 
+@bot.command(name="point")
+@commands.guild_only()
+@is_high_staff_check()
+async def set_point_channel_command(ctx: commands.Context, channel_arg: str = None) -> None:
+    ch = _extract_text_channel_from_text(ctx, channel_arg or "") or (ctx.channel if isinstance(ctx.channel, discord.TextChannel) else None)
+    if ch is None:
+        await ctx.send("حدد قناة نصية صالحة مثل: `-point`")
+        return
+    st = _get_staff_guild_state(ctx.guild.id)
+    st["point_channel_id"] = ch.id
+    save_staff_system_data(staff_system_store)
+    await ctx.send(f"تم تحديد {ch.mention} لتسجيل النقاط بالرموز (`Td 1`، `Td 100`، وغيرها).")
+
+
+@bot.command(name="نقاط", aliases=["points_set"])
+@commands.guild_only()
+@is_high_staff_check()
+async def set_member_unlimited_points_command(ctx: commands.Context, member: discord.Member = None, points_value: int = None) -> None:
+    target = resolve_target_member(ctx, member) if member or (ctx.message and ctx.message.mentions) else None
+    if target is None or points_value is None:
+        await ctx.send("الاستخدام: `-نقاط @عضو 100`")
+        return
+
+    st = _get_staff_guild_state(ctx.guild.id)
+    if st.get("board_channel_id") is None and isinstance(ctx.channel, discord.TextChannel):
+        st["board_channel_id"] = ctx.channel.id
+
+    _set_staff_leaderboard_points(ctx.guild, target.id, int(points_value))
+    await refresh_live_staff_panel(ctx.guild)
+    await ctx.send(f"تم تسجيل **{int(points_value)}** نقطة لـ {target.mention}.")
+
+
 @bot.command(name="اسبوع", aliases=["أسبوع", "week_channel"])
 @commands.guild_only()
 @is_high_staff_check()
@@ -2851,9 +2931,12 @@ async def set_weekly_reset_channel_command(ctx: commands.Context, channel_arg: s
 async def inspect_week_leaderboard_command(ctx: commands.Context, week_number: int = None) -> None:
     st = _get_staff_guild_state(ctx.guild.id)
     target_week = int(week_number) if week_number is not None else int(st.get("current_week", 5))
-    _, embeds = _format_week_report_embeds(ctx.guild, target_week, mention_all_mgmt=False)
-    for emb in embeds:
-        await ctx.send(embed=emb)
+    mentions_txt, embeds = _format_week_report_embeds(ctx.guild, target_week, mention_all_mgmt=True)
+    for idx_e, emb in enumerate(embeds):
+        if idx_e == 0 and mentions_txt:
+            await ctx.send(content=mentions_txt, embed=emb, allowed_mentions=discord.AllowedMentions(users=True))
+        else:
+            await ctx.send(embed=emb)
 
 
 @bot.command(name="هنا", aliases=["قرار_هنا", "leave_here"])
@@ -2872,17 +2955,22 @@ async def set_leave_decision_here_command(ctx: commands.Context) -> None:
 @bot.command(name="انزال", aliases=["إنزال", "demote"])
 @commands.guild_only()
 @is_high_staff_check()
-async def demote_staff_rank_command(ctx: commands.Context, member: discord.Member = None, tiers_count: int = 1) -> None:
-    target = resolve_target_member(ctx, member) if member or (ctx.message and ctx.message.mentions) else None
+async def demote_staff_rank_command(ctx: commands.Context, *, raw_args: str = None) -> None:
+    if not raw_args or not raw_args.strip():
+        await ctx.send("الاستخدام: `-انزال @عضو _ @رتبة`")
+        return
+
+    target = None
+    if ctx.message and ctx.message.mentions:
+        target = ctx.message.mentions[0]
     if target is None:
-        await ctx.send("الاستخدام: `-انزال @عضو` أو `-انزال @عضو 2`")
+        first_tok = raw_args.strip().split()[0]
+        target = await _find_member_smart(ctx.guild, first_tok)
+    if target is None or not isinstance(target, discord.Member):
+        await ctx.send("لم يتم العثور على العضو المحدد.")
         return
 
     cur_idx = _get_member_staff_rank_index(target)
-    if cur_idx is None:
-        await ctx.send(f"العضو {target.mention} لا يحمل أياً من رتب الإدارة (`t.`, `c.`, `h.`, `A.`, `E.`, `S.`).")
-        return
-
     if cur_idx == 0:
         low_emb = discord.Embed(
             description="هذا الاداري يحمل اقل رول",
@@ -2891,32 +2979,52 @@ async def demote_staff_rank_command(ctx: commands.Context, member: discord.Membe
         await ctx.send(embed=low_emb, view=FireStaffMemberView(target.id))
         return
 
-    steps = max(1, int(tiers_count or 1))
-    new_idx = max(0, cur_idx - steps)
-    new_label, _ = STAFF_RANK_TIERS[new_idx]
-    new_role = _find_staff_rank_role(ctx.guild, new_label)
-    if new_role is None:
-        try:
-            new_role = await ctx.guild.create_role(name=new_label, reason="إنزال رتبة إدارية")
-        except discord.Forbidden:
-            await ctx.send(f"تعذر العثور على أو إنشاء رول `{new_label}`.")
-            return
+    text_no_user = re.sub(r"<@!?\d+>", " ", raw_args)
+    parts = re.split(r"\s*_\s*", text_no_user.strip(), maxsplit=1)
 
-    if new_role >= ctx.guild.me.top_role:
-        await ctx.send(f"ترتيب رول {new_role.mention} أعلى أو مساوٍ لرول البوت.")
+    from_role = None
+    to_role = None
+
+    if ctx.message and ctx.message.role_mentions:
+        r_mentions = ctx.message.role_mentions
+        if len(r_mentions) >= 2:
+            from_role, to_role = r_mentions[0], r_mentions[1]
+        elif len(r_mentions) == 1:
+            to_role = r_mentions[0]
+
+    if len(parts) == 2:
+        if from_role is None:
+            for tok in reversed(parts[0].strip().split()):
+                r = _find_existing_role_smart(ctx.guild, tok)
+                if r is not None:
+                    from_role = r
+                    break
+        if to_role is None:
+            for tok in parts[1].strip().split():
+                r = _find_existing_role_smart(ctx.guild, tok)
+                if r is not None:
+                    to_role = r
+                    break
+
+    if to_role is None:
+        if cur_idx is not None and cur_idx > 0:
+            prev_label, _ = STAFF_RANK_TIERS[cur_idx - 1]
+            to_role = _find_existing_role_smart(ctx.guild, prev_label)
+
+    if to_role is None:
+        await ctx.send("لم يتم العثور على الرتبة المطلوبة في السيرفر.")
+        return
+
+    if to_role >= ctx.guild.me.top_role:
+        await ctx.send(f"ترتيب رول {to_role.mention} أعلى أو مساوٍ لرول البوت.")
         return
 
     try:
-        old_roles = []
-        for lbl, _ in STAFF_RANK_TIERS:
-            rr = _find_staff_rank_role(ctx.guild, lbl)
-            if rr is not None and rr != new_role and rr in target.roles and rr < ctx.guild.me.top_role:
-                old_roles.append(rr)
-        if old_roles:
-            await target.remove_roles(*old_roles, reason=f"إنزال رتبة بواسطة {ctx.author}")
-        if new_role not in target.roles:
-            await target.add_roles(new_role, reason=f"إنزال رتبة بواسطة {ctx.author}")
-        await ctx.send(f"تم إنزال رتبة {target.mention} إلى {new_role.mention}.")
+        if from_role is not None and from_role in target.roles and from_role < ctx.guild.me.top_role:
+            await target.remove_roles(from_role, reason=f"إنزال رتبة بواسطة {ctx.author}")
+        if to_role not in target.roles:
+            await target.add_roles(to_role, reason=f"إنزال رتبة بواسطة {ctx.author}")
+        await ctx.send(f"تم إنزال رتبة {target.mention} إلى {to_role.mention}.")
     except discord.Forbidden:
         await ctx.send("ليس لدى البوت صلاحية كافية لتعديل رتب هذا العضو.")
 
@@ -2930,7 +3038,7 @@ async def fire_staff_command(ctx: commands.Context, member: discord.Member = Non
         await ctx.send("الاستخدام: `-فصل @عضو`")
         return
     await _execute_fire_staff_member(ctx.guild, target, ctx.author)
-    await ctx.send(f"تم فصل {target.mention} من الإدارة وسحب رولاته وإعطاؤه رول `membar`.")
+    await ctx.send("تم الفصل")
 
 
 def _sanitize_asset_name(raw_name: str, default_prefix: str = "asset") -> str:
@@ -3178,20 +3286,20 @@ async def transfer_members_roles_command(ctx: commands.Context, *, raw_args: str
     if len(parts) == 2:
         if from_role is None:
             for tok in reversed(parts[0].strip().split()):
-                r = _find_role_smart(guild, tok)
+                r = _find_existing_role_smart(guild, tok)
                 if r is not None:
                     from_role = r
                     break
         if to_role is None:
             for tok in parts[1].strip().split():
-                r = _find_role_smart(guild, tok)
+                r = _find_existing_role_smart(guild, tok)
                 if r is not None:
                     to_role = r
                     break
     else:
         found_roles = []
         for tok in raw_args.split():
-            r = _find_role_smart(guild, tok)
+            r = _find_existing_role_smart(guild, tok)
             if r is not None and r not in found_roles:
                 found_roles.append(r)
         if len(found_roles) >= 2:
@@ -3677,12 +3785,9 @@ async def clear_command(ctx: commands.Context, amount_arg: str = "100", channel_
 
 
 async def get_jail_role_fast(guild: discord.Guild, jail_channel: discord.TextChannel):
-    jail_role = discord.utils.get(guild.roles, name=JAIL_ROLE_NAME)
+    jail_role = _find_existing_role_smart(guild, JAIL_ROLE_NAME)
     if jail_role is None:
-        try:
-            jail_role = await guild.create_role(name=JAIL_ROLE_NAME, reason="رول السجن لظهور قناة jail-chat فقط")
-        except discord.Forbidden:
-            return None
+        return None
 
     if guild.id not in jail_prepared_guilds:
         jail_prepared_guilds.add(guild.id)
@@ -3714,7 +3819,7 @@ async def jail_command(ctx: commands.Context, member=None, *, reason: str = "م�
 
     jail_role = await get_jail_role_fast(guild, jail_channel)
     if jail_role is None:
-        await ctx.send("ليس لدى البوت صلاحية Manage Roles لإنشاء أو إدارة رول السجن.")
+        await ctx.send(f"لم يتم العثور على رول `{JAIL_ROLE_NAME}` في السيرفر.")
         return
 
     removable_roles = [
@@ -3749,7 +3854,7 @@ async def unjail_command(ctx: commands.Context, member=None) -> None:
     target = resolve_target_member(ctx, member)
     guild = ctx.guild
     key = f"{guild.id}:{target.id}"
-    jail_role = discord.utils.get(guild.roles, name=JAIL_ROLE_NAME)
+    jail_role = _find_existing_role_smart(guild, JAIL_ROLE_NAME)
 
     saved_ids = jailed_saved_roles.get(key, [])
     restored_count = 0
@@ -4051,10 +4156,12 @@ async def commands_part_one(ctx: commands.Context) -> None:
 async def commands_part_two(ctx: commands.Context) -> None:
     part_two_a = (
         "**الجزء الثاني — الإدارة العليا (اللوحات، التقارير، الرولات):**\n"
-        "• `staff 1` — تثبيت لوحة LIVE STAFF PANEL وتحديثها كل 30 ثانية\n"
+        "• `staff 1` — تحديد قناة اللوحة الحية للترتيب\n"
+        "• `-point` — تحديد قناة تسجيل النقاط بالرموز\n"
+        "• `-نقاط @عضو 100` — تسجيل نقاط غير محدودة لعضو\n"
         "• `-اسبوع` / `-كشف_اسبوع 5` — تعيين قناة التصفير يوم الأحد وكشف أسبوع محدد\n"
         "• `-هنا` — تعيين قناة إرسال قرارات الإجازة مع المنشن\n"
-        "• `-انزال @عضو` / `-فصل @عضو` — إنزال رتبة إداري أو فصله ومنحه membar\n"
+        "• `-انزال @عضو _ @رتبة` / `-فصل @عضو` — إنزال رتبة إداري أو فصله ومنحه member\n"
         "• `log 1` إلى `log 6` — تعيين قنوات اللوق يدوياً\n"
         "• `-addmj` — رفع صورة أو صورة متحركة كإيموجي للسيرفر\n"
         "• `-addst` — رفع صورة أو صورة متحركة أو ستيكر كستيكر للسيرفر\n"
@@ -4078,7 +4185,7 @@ async def commands_part_two(ctx: commands.Context) -> None:
         "• `-role` / `-roleremove` — إعطاء أو سحب رول من عضو\n"
         "• `-addrole` / `-srole` — إنشاء رول جديد أو سريع\n"
         "• `-roleall` / `-check` — إعطاء رول للجميع أو عرض أعضائه\n"
-        "• `-here` / `-pic` / `-live` — إعطاء رولات Here أو pic أو live\n"
+        "• `-here` / `-pic` / `-live` — إعطاء رولات موجودة في السيرفر\n"
         "• `-nick` — تغيير أو إزالة الاسم المستعار لعضو\n"
         "• `-colors` / `-color` / `-mcolors` / `-ctcolors` — إدارة الألوان\n"
         "• `-rolebc` — بث رسالة خاصة لأعضاء رول محدد"
@@ -4452,6 +4559,11 @@ async def extra_addrole_command(ctx: commands.Context, *, args: str = None) -> N
     else:
         role_name = args.strip()
 
+    existing = _find_existing_role_smart(ctx.guild, role_name)
+    if existing is not None:
+        await ctx.send(f"الرول موجود مسبقاً في السيرفر: {existing.mention}")
+        return
+
     try:
         created = await ctx.guild.create_role(name=role_name, color=parsed_color, reason=f"إنشاء رول بواسطة {ctx.author}")
         await ctx.send(f"تم إنشاء الرول {created.mention} بنجاح.")
@@ -4465,6 +4577,10 @@ async def extra_addrole_command(ctx: commands.Context, *, args: str = None) -> N
 async def extra_srole_command(ctx: commands.Context, *, role_name: str = None) -> None:
     if not role_name or not role_name.strip():
         await ctx.send("الاستخدام الصحيح: `-srole اسم_الرول`")
+        return
+    existing = _find_existing_role_smart(ctx.guild, role_name.strip())
+    if existing is not None:
+        await ctx.send(f"الرول موجود مسبقاً في السيرفر: {existing.mention}")
         return
     try:
         created = await ctx.guild.create_role(name=role_name.strip(), reason=f"إنشاء سريع بواسطة {ctx.author}")
@@ -4511,16 +4627,16 @@ async def extra_role_check_command(ctx: commands.Context, *, role_arg: str = Non
     await ctx.send(embed=embed)
 
 
-async def _assign_named_role(ctx: commands.Context, member: discord.Member, role_name: str) -> None:
-    role = discord.utils.find(lambda r: r.name.lower() == role_name.lower(), ctx.guild.roles)
+async def _assign_existing_role_only(ctx: commands.Context, member: discord.Member, role_query: str) -> None:
+    role = _find_existing_role_smart(ctx.guild, role_query)
     if role is None:
-        try:
-            role = await ctx.guild.create_role(name=role_name, reason=f"إنشاء رول {role_name} تلقائياً")
-        except discord.Forbidden:
-            await ctx.send(f"الرول `{role_name}` غير موجود وتعذر إنشاؤه.")
-            return
+        await ctx.send(f"لم يتم العثور على رول مطابق لـ `{role_query}` في السيرفر.")
+        return
+    if role >= ctx.guild.me.top_role:
+        await ctx.send(f"ترتيب رول {role.mention} أعلى أو مساوٍ لرول البوت.")
+        return
     try:
-        await member.add_roles(role, reason=f"إعطاء رول {role_name} بواسطة {ctx.author}")
+        await member.add_roles(role, reason=f"إعطاء رول {role.name} بواسطة {ctx.author}")
         await ctx.send(f"تم إعطاء رول {role.mention} إلى {member.mention}.")
     except discord.Forbidden:
         await ctx.send("ليس لدى البوت صلاحية أو ترتيب كافٍ لإعطاء الرول.")
@@ -4531,7 +4647,7 @@ async def _assign_named_role(ctx: commands.Context, member: discord.Member, role
 @is_high_staff_check()
 async def extra_here_role_command(ctx: commands.Context, member: discord.Member = None) -> None:
     target = resolve_target_member(ctx, member)
-    await _assign_named_role(ctx, target, "Here")
+    await _assign_existing_role_only(ctx, target, "Here")
 
 
 @bot.command(name="pic")
@@ -4539,7 +4655,7 @@ async def extra_here_role_command(ctx: commands.Context, member: discord.Member 
 @is_high_staff_check()
 async def extra_pic_role_command(ctx: commands.Context, member: discord.Member = None) -> None:
     target = resolve_target_member(ctx, member)
-    await _assign_named_role(ctx, target, "pic")
+    await _assign_existing_role_only(ctx, target, "pic")
 
 
 @bot.command(name="live")
@@ -4547,7 +4663,23 @@ async def extra_pic_role_command(ctx: commands.Context, member: discord.Member =
 @is_high_staff_check()
 async def extra_live_role_command(ctx: commands.Context, member: discord.Member = None) -> None:
     target = resolve_target_member(ctx, member)
-    await _assign_named_role(ctx, target, "live")
+    await _assign_existing_role_only(ctx, target, "live")
+
+
+@bot.command(name="sticker")
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_sticker_role_command(ctx: commands.Context, member: discord.Member = None) -> None:
+    target = resolve_target_member(ctx, member)
+    await _assign_existing_role_only(ctx, target, "sticker")
+
+
+@bot.command(name="soundbord", aliases=["soundboard"])
+@commands.guild_only()
+@is_high_staff_check()
+async def extra_soundboard_role_command(ctx: commands.Context, member: discord.Member = None) -> None:
+    target = resolve_target_member(ctx, member)
+    await _assign_existing_role_only(ctx, target, "soundbord")
 
 
 @bot.command(name="nick")
@@ -4579,7 +4711,7 @@ async def extra_color_command(ctx: commands.Context, index: int = None) -> None:
         return
     name, val = PALETTE_COLORS[index - 1]
     role_title = f"Color-{name}"
-    role = discord.utils.find(lambda r: r.name.lower() == role_title.lower(), ctx.guild.roles)
+    role = _find_existing_role_smart(ctx.guild, role_title)
     if role is None:
         try:
             role = await ctx.guild.create_role(name=role_title, color=discord.Color(val), reason="رتبة لون")
@@ -4587,7 +4719,7 @@ async def extra_color_command(ctx: commands.Context, index: int = None) -> None:
             await ctx.send("ليس لدى البوت صلاحية إنشاء رول اللون.")
             return
     for cname, _ in PALETTE_COLORS:
-        old_r = discord.utils.find(lambda r: r.name.lower() == f"color-{cname.lower()}", ctx.guild.roles)
+        old_r = _find_existing_role_smart(ctx.guild, f"Color-{cname}")
         if old_r and old_r in ctx.author.roles:
             try:
                 await ctx.author.remove_roles(old_r)
@@ -4614,7 +4746,7 @@ async def extra_ctcolors_command(ctx: commands.Context) -> None:
     created = 0
     for name, val in PALETTE_COLORS:
         r_name = f"Color-{name}"
-        if discord.utils.find(lambda r: r.name.lower() == r_name.lower(), ctx.guild.roles) is None:
+        if _find_existing_role_smart(ctx.guild, r_name) is None:
             try:
                 await ctx.guild.create_role(name=r_name, color=discord.Color(val), reason="إنشاء رتب الألوان تلقائياً")
                 created += 1
@@ -5025,39 +5157,42 @@ async def extra_voiceroom_command(ctx: commands.Context) -> None:
     lines = []
     for vc in ctx.guild.voice_channels:
         names = ", ".join(m.display_name for m in vc.members if not m.bot) or "فارغة"
-        lines.append(f"**{vc.name}** ({len([m for m in vc.members if not m.bot])}): {names}")
-    await ctx.send(embed=discord.Embed(title="أعضاء الغرف الصوتية", description="\n".join(lines) or "لا توجد غرف صوتية", color=discord.Color.blurple()))
+        lines.append(f"**{vc.name}** ({len(vc.members)}): {names}")
+    await ctx.send(embed=discord.Embed(title="حالة الغرف الصوتية", description="\n".join(lines) or "لا توجد غرف صوتية", color=discord.Color.teal()))
 
 
 @bot.command(name="unban")
 @commands.guild_only()
 @is_high_staff_check()
-async def extra_unban_command(ctx: commands.Context, user_id: int = None) -> None:
-    if user_id is None:
-        await ctx.send("الاستخدام الصحيح: `-unban <ID>`")
+async def extra_unban_command(ctx: commands.Context, user_id_or_name: str = None) -> None:
+    if not user_id_or_name:
+        await ctx.send("الاستخدام الصحيح: `-unban <User_ID>`")
         return
+    cleaned = user_id_or_name.strip().strip("<@!>").strip()
     try:
-        user_obj = await bot.fetch_user(user_id)
-        await ctx.guild.unban(user_obj, reason=f"رفع حظر بواسطة {ctx.author}")
-        await ctx.send(f"تم رفع الحظر عن `{user_id}`.")
-    except Exception as exc:
-        await ctx.send(f"تعذر رفع الحظر: {exc}")
+        bans = [entry async for entry in ctx.guild.bans()]
+        for entry in bans:
+            if str(entry.user.id) == cleaned or entry.user.name.lower() == cleaned.lower():
+                await ctx.guild.unban(entry.user, reason=f"فك حظر بواسطة {ctx.author}")
+                await ctx.send(f"تم فك الحظر عن **{entry.user}** (`{entry.user.id}`).")
+                return
+        await ctx.send("لم يتم العثور على هذا المستخدم في قائمة المحظورين.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية Ban Members.")
 
 
 @bot.command(name="unban-all")
 @commands.guild_only()
 @is_high_staff_check()
 async def extra_unban_all_command(ctx: commands.Context) -> None:
-    unbanned = 0
     try:
-        async for entry in ctx.guild.bans():
-            try:
-                await ctx.guild.unban(entry.user, reason=f"unban-all بواسطة {ctx.author}")
-                unbanned += 1
-                await asyncio.sleep(0.4)
-            except discord.Forbidden:
-                pass
-        await ctx.send(f"تم رفع الحظر عن **{unbanned}** عضو.")
+        bans = [entry async for entry in ctx.guild.bans()]
+        unbanned = 0
+        for entry in bans:
+            await ctx.guild.unban(entry.user, reason=f"unban-all بواسطة {ctx.author}")
+            unbanned += 1
+            await asyncio.sleep(0.5)
+        await ctx.send(f"تم فك الحظر عن **{unbanned}** مستخدم.")
     except discord.Forbidden:
         await ctx.send("ليس لدى البوت صلاحية Ban Members.")
 
@@ -5067,29 +5202,39 @@ async def extra_unban_all_command(ctx: commands.Context) -> None:
 @is_high_staff_check()
 async def extra_allbans_command(ctx: commands.Context) -> None:
     try:
-        entries = [f"`{b.user.id}` — {b.user}" async for b in ctx.guild.bans()]
-        if not entries:
+        bans = [entry async for entry in ctx.guild.bans()]
+        if not bans:
             await ctx.send("لا توجد حسابات محظورة حالياً.")
             return
-        await ctx.send(embed=discord.Embed(title=f"قائمة المحظورين ({len(entries)})", description="\n".join(entries[:25]), color=discord.Color.dark_grey()))
+        lines = [f"`{idx+1}` — {b.user} (`{b.user.id}`)" for idx, b in enumerate(bans[:25])]
+        await ctx.send(embed=discord.Embed(title=f"قائمة المحظورين ({len(bans)})", description="\n".join(lines), color=discord.Color.red()))
     except discord.Forbidden:
         await ctx.send("ليس لدى البوت صلاحية Ban Members.")
 
 
 @bot.command(name="unprison")
 @commands.guild_only()
-@is_high_staff_check()
+@is_management_or_high_staff_check()
 async def extra_unprison_command(ctx: commands.Context, member=None) -> None:
     await unjail_command(ctx, member=member)
 
 
-def main() -> None:
-    raw_token = os.getenv(TOKEN_ENV_VAR)
-    token = raw_token.strip().strip('"').strip("'") if raw_token else ""
-    if not token:
-        raise RuntimeError("Railway environment variable 'TOKEN' is missing or empty.")
-    bot.run(token)
+@bot.event
+async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
+    if isinstance(error, commands.CheckFailure):
+        return
+    if isinstance(error, commands.MemberNotFound):
+        await ctx.send("لم يتم العثور على العضو المحدد. يرجى منشن العضو بشكل صحيح.")
+        return
+    if isinstance(error, commands.BadArgument):
+        await ctx.send("أحد المدخلات غير صحيح. يرجى مراجعة صيغة الأمر.")
+        return
+    if isinstance(error, commands.CommandNotFound):
+        return
+    print(f"Command error in {ctx.command}: {error}")
 
 
-if __name__ == "__main__":
-    main()
+token = os.getenv(TOKEN_ENV_VAR)
+if not token:
+    raise RuntimeError(f"Missing {TOKEN_ENV_VAR} in environment variables.")
+bot.run(token)
