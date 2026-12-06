@@ -15,6 +15,13 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 from PIL import Image, ImageDraw, ImageFont
 
+try:
+    import arabic_reshaper
+    from bidi.algorithm import get_display as bidi_display
+    HAS_ARABIC_SHAPER = True
+except Exception:
+    HAS_ARABIC_SHAPER = False
+
 load_dotenv()
 
 TOKEN_ENV_VAR = "TOKEN"
@@ -39,6 +46,9 @@ DEFAULT_TIMEZONE = "Africa/Khartoum"
 
 # اسم ملف البنر المرفوع في مستودع GitHub
 ZAJIL_BANNER_SOURCE = "zajil-banner.png.jpg"
+
+# اسم ملف صورة خلفية الاعتراف المرفوعة في مستودع GitHub
+CONFESSION_BG_IMAGE = "confession-bg.jpg"
 
 IMAGE_URL_PATTERN = re.compile(r"(https?://\S+\.(?:png|jpe?g|webp|gif)(?:\?\S*)?)", re.IGNORECASE)
 
@@ -484,8 +494,9 @@ async def _send_management_movement_log(
 
 def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf" if bold else "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/fonts-arabeyes/ae_AlMohanad.ttf",
         "arial.ttf",
     ]
     for path in candidates:
@@ -497,11 +508,131 @@ def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
+def _shape_text_for_canvas(text: str) -> str:
+    if not text:
+        return ""
+    if HAS_ARABIC_SHAPER and any("\u0600" <= ch <= "\u06FF" for ch in text):
+        try:
+            reshaped = arabic_reshaper.reshape(text)
+            return bidi_display(reshaped)
+        except Exception:
+            pass
+    return text
+
+
 def draw_centered_text(draw: ImageDraw.ImageDraw, cx: int, cy: int, text: str, font: ImageFont.ImageFont, fill) -> None:
-    bbox = draw.textbbox((0, 0), text, font=font)
+    rendered = _shape_text_for_canvas(text)
+    bbox = draw.textbbox((0, 0), rendered, font=font)
     tw = bbox[2] - bbox[0]
     th = bbox[3] - bbox[1]
-    draw.text((cx - tw // 2, cy - th // 2 - bbox[1]), text, fill=fill, font=font)
+    draw.text((cx - tw // 2, cy - th // 2 - bbox[1]), rendered, fill=fill, font=font)
+
+
+def _wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, max_width: int) -> list:
+    paragraphs = text.splitlines() if text.splitlines() else [text]
+    lines = []
+
+    for para in paragraphs:
+        clean_para = para.strip()
+        if not clean_para:
+            if lines:
+                lines.append("")
+            continue
+
+        words = clean_para.split()
+        cur_line = ""
+        for word in words:
+            candidate = f"{cur_line} {word}".strip() if cur_line else word
+            rendered_cand = _shape_text_for_canvas(candidate)
+            bbox = draw.textbbox((0, 0), rendered_cand, font=font)
+            w = bbox[2] - bbox[0]
+            if w <= max_width or not cur_line:
+                cur_line = candidate
+            else:
+                lines.append(cur_line)
+                cur_line = word
+        if cur_line:
+            lines.append(cur_line)
+
+    return lines if lines else [text.strip()]
+
+
+async def build_confession_card_file(confession_text: str) -> discord.File:
+    bg_path = (CONFESSION_BG_IMAGE or "").strip()
+    if bg_path and os.path.exists(bg_path):
+        try:
+            img = Image.open(bg_path).convert("RGBA")
+        except Exception:
+            img = Image.new("RGBA", (1024, 1024), (16, 17, 20, 255))
+    else:
+        img = Image.new("RGBA", (1024, 1024), (16, 17, 20, 255))
+
+    w, h = img.size
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    # منطقة الصندوق الداكن الأوسط في الصورة
+    box_x0 = int(w * 0.16)
+    box_y0 = int(h * 0.21)
+    box_x1 = int(w * 0.84)
+    box_y1 = int(h * 0.77)
+
+    # طبقة تظليل خفيفة داخل الصندوق لزيادة وضوح النص العريض
+    draw.rounded_rectangle(
+        [box_x0, box_y0, box_x1, box_y1],
+        radius=int(min(w, h) * 0.03),
+        fill=(14, 15, 18, 120),
+    )
+
+    inner_w = max(160, int((box_x1 - box_x0) * 0.86))
+    inner_h = max(140, int((box_y1 - box_y0) * 0.84))
+    box_cx = (box_x0 + box_x1) // 2
+    box_cy = (box_y0 + box_y1) // 2
+
+    chosen_font = load_font(56, bold=True)
+    wrapped_lines = _wrap_text_lines(draw, confession_text, chosen_font, inner_w)
+
+    for font_size in range(56, 23, -4):
+        test_font = load_font(font_size, bold=True)
+        test_lines = _wrap_text_lines(draw, confession_text, test_font, inner_w)
+        line_step = int(font_size * 1.42)
+        total_h = len(test_lines) * line_step
+        max_w = max(
+            draw.textbbox((0, 0), _shape_text_for_canvas(ln), font=test_font)[2]
+            - draw.textbbox((0, 0), _shape_text_for_canvas(ln), font=test_font)[0]
+            for ln in test_lines
+        )
+        if total_h <= inner_h and max_w <= inner_w:
+            chosen_font = test_font
+            wrapped_lines = test_lines
+            break
+    else:
+        chosen_font = load_font(26, bold=True)
+        wrapped_lines = _wrap_text_lines(draw, confession_text, chosen_font, inner_w)
+
+    font_sz = getattr(chosen_font, "size", 36)
+    line_step = int(font_sz * 1.42)
+    total_text_h = len(wrapped_lines) * line_step
+    start_y = box_cy - total_text_h // 2
+
+    for idx, line in enumerate(wrapped_lines):
+        if not line:
+            continue
+        rendered_line = _shape_text_for_canvas(line)
+        bbox = draw.textbbox((0, 0), rendered_line, font=chosen_font)
+        lw = bbox[2] - bbox[0]
+        lh = bbox[3] - bbox[1]
+        lx = box_cx - lw // 2
+        ly = start_y + idx * line_step + (line_step - lh) // 2 - bbox[1]
+
+        # ظل خفيف عريض لقراءة واضحة فوق أي خلفية
+        draw.text((lx + 2, ly + 2), rendered_line, fill=(0, 0, 0, 210), font=chosen_font)
+        draw.text((lx, ly), rendered_line, fill=(255, 255, 255, 255), font=chosen_font)
+
+    rgb_img = img.convert("RGB")
+    buf = io.BytesIO()
+    rgb_img.save(buf, format="PNG")
+    buf.seek(0)
+    return discord.File(buf, filename="confession.png")
 
 
 def build_fresh_member_card_base(width: int = 1160, height: int = 470) -> Image.Image:
@@ -613,7 +744,7 @@ async def generate_reference_style_card(
         img.paste(avatar_img, (av_x0, av_y0), mask)
 
     display_name = member.display_name[:22]
-    nbbox = draw.textbbox((0, 0), display_name, font=name_font)
+    nbbox = draw.textbbox((0, 0), _shape_text_for_canvas(display_name), font=name_font)
     nw = nbbox[2] - nbbox[0]
     nh = nbbox[3] - nbbox[1]
     pill_w = max(176, nw + 44)
@@ -1153,11 +1284,13 @@ class ZajelSendModal(discord.ui.Modal):
                 return
 
             mention_target = target.mention if target is not None else self.recipient_input.value.strip()
-            plain_confession = f"{user_msg}\n{mention_target}"
+            confession_header = f"وصلك اعتراف 🤍\n{mention_target}"
+            conf_card_file = await build_confession_card_file(user_msg)
 
             try:
                 sent_msg = await conf_ch.send(
-                    content=plain_confession,
+                    content=confession_header,
+                    file=conf_card_file,
                     allowed_mentions=discord.AllowedMentions(users=True),
                 )
                 await sent_msg.add_reaction("🤍")
