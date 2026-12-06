@@ -1,8 +1,5 @@
 discord.py>=2.4.0
 Pillow>=10.0.0
 python-dotenv>=1.0.0
-discord.py
-python-dotenv
-Pillow
 arabic-reshaper
 python-bidi
