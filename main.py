@@ -47,9 +47,14 @@ DEFAULT_TIMEZONE = "Africa/Khartoum"
 ZAJIL_BANNER_SOURCE = "zajil-banner.png.jpg"
 CONFESSION_BG_IMAGE = "confession-bg.jpg"
 AUTO_FONT_FILE = "Cairo-Bold.ttf"
-AUTO_FONT_URL = "https://github.com/google/fonts/raw/main/ofl/cairo/Cairo%5Bslnt%2Cwght%5D.ttf"
+AUTO_FONT_URL = "https://github.com/google/fonts/raw/main/ofl/cairo/static/Cairo-Bold.ttf"
+EMOJI_FONT_FILE = "NotoColorEmoji.ttf"
+EMOJI_FONT_URL = "https://github.com/googlefonts/noto-emoji/raw/main/fonts/NotoColorEmoji.ttf"
 
 IMAGE_URL_PATTERN = re.compile(r"(https?://\S+\.(?:png|jpe?g|webp|gif)(?:\?\S*)?)", re.IGNORECASE)
+EMOJI_CHAR_PATTERN = re.compile(
+    r"([\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF]+)"
+)
 
 LOG_SLOT_DEFINITIONS = {
     1: ("تحذيرات", WARNINGS_CHANNEL_NAME),
@@ -491,21 +496,26 @@ async def _send_management_movement_log(
         pass
 
 
-def ensure_font_file_exists() -> str:
-    if os.path.exists(AUTO_FONT_FILE) and os.path.getsize(AUTO_FONT_FILE) > 10000:
-        return AUTO_FONT_FILE
+def _download_asset_sync(url: str, dest_path: str) -> str:
     try:
-        data = urllib.request.urlopen(AUTO_FONT_URL, timeout=12).read()
+        data = urllib.request.urlopen(url, timeout=12).read()
         if data and len(data) > 10000:
-            with open(AUTO_FONT_FILE, "wb") as f:
+            with open(dest_path, "wb") as f:
                 f.write(data)
-            return AUTO_FONT_FILE
+            return dest_path
     except Exception:
         pass
     return ""
 
 
-def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
+def ensure_fonts_ready_sync() -> None:
+    if not (os.path.exists(AUTO_FONT_FILE) and os.path.getsize(AUTO_FONT_FILE) > 10000):
+        _download_asset_sync(AUTO_FONT_URL, AUTO_FONT_FILE)
+    if not (os.path.exists(EMOJI_FONT_FILE) and os.path.getsize(EMOJI_FONT_FILE) > 10000):
+        _download_asset_sync(EMOJI_FONT_URL, EMOJI_FONT_FILE)
+
+
+def load_font(size: int, bold: bool = True) -> ImageFont.ImageFont:
     candidates = [
         AUTO_FONT_FILE,
         "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf" if bold else "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
@@ -513,7 +523,7 @@ def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/fonts-arabeyes/ae_AlMohanad.ttf",
-        "arial.ttf",
+        "arialbd.ttf" if bold else "arial.ttf",
     ]
     for path in candidates:
         if path and os.path.exists(path):
@@ -521,15 +531,22 @@ def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
                 return ImageFont.truetype(path, size=size)
             except OSError:
                 continue
-
-    downloaded = ensure_font_file_exists()
-    if downloaded:
-        try:
-            return ImageFont.truetype(downloaded, size=size)
-        except OSError:
-            pass
-
     return ImageFont.load_default()
+
+
+def load_emoji_font(size: int):
+    emoji_candidates = [
+        EMOJI_FONT_FILE,
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf",
+    ]
+    for path in emoji_candidates:
+        if path and os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except OSError:
+                continue
+    return None
 
 
 def _shape_text_for_canvas(text: str) -> str:
@@ -544,6 +561,87 @@ def _shape_text_for_canvas(text: str) -> str:
     return text
 
 
+def _split_text_and_emojis(text: str) -> list:
+    parts = []
+    last = 0
+    for m in EMOJI_CHAR_PATTERN.finditer(text):
+        if m.start() > last:
+            parts.append(("text", text[last:m.start()]))
+        parts.append(("emoji", m.group(1)))
+        last = m.end()
+    if last < len(text):
+        parts.append(("text", text[last:]))
+    return parts if parts else [("text", text)]
+
+
+def _measure_mixed_line(
+    draw: ImageDraw.ImageDraw,
+    line: str,
+    text_font: ImageFont.ImageFont,
+    emoji_font,
+) -> tuple:
+    segments = _split_text_and_emojis(line)
+    total_w = 0
+    max_h = 0
+    f_sz = getattr(text_font, "size", 36) or 36
+
+    for kind, content in segments:
+        if kind == "emoji" and emoji_font is not None:
+            try:
+                ebbox = draw.textbbox((0, 0), content, font=emoji_font)
+                ew = max(f_sz, ebbox[2] - ebbox[0])
+                eh = max(f_sz, ebbox[3] - ebbox[1])
+                total_w += ew + 4
+                max_h = max(max_h, eh)
+                continue
+            except Exception:
+                pass
+        rendered = _shape_text_for_canvas(content)
+        bbox = draw.textbbox((0, 0), rendered, font=text_font)
+        tw = max(0, bbox[2] - bbox[0])
+        th = max(f_sz, bbox[3] - bbox[1])
+        total_w += tw
+        max_h = max(max_h, th)
+
+    return total_w, max_h if max_h > 0 else int(f_sz * 1.2)
+
+
+def _draw_mixed_line_centered(
+    draw: ImageDraw.ImageDraw,
+    box_cx: int,
+    line_top_y: int,
+    line_h: int,
+    line: str,
+    text_font: ImageFont.ImageFont,
+    emoji_font,
+) -> None:
+    line_w, _ = _measure_mixed_line(draw, line, text_font, emoji_font)
+    cur_x = box_cx - line_w // 2
+    f_sz = getattr(text_font, "size", 36) or 36
+
+    for kind, content in _split_text_and_emojis(line):
+        if kind == "emoji" and emoji_font is not None:
+            try:
+                ebbox = draw.textbbox((0, 0), content, font=emoji_font)
+                ew = max(f_sz, ebbox[2] - ebbox[0])
+                eh = max(f_sz, ebbox[3] - ebbox[1])
+                ey = line_top_y + (line_h - eh) // 2 - ebbox[1]
+                draw.text((cur_x, ey), content, font=emoji_font, embedded_color=True)
+                cur_x += ew + 4
+                continue
+            except Exception:
+                pass
+
+        rendered = _shape_text_for_canvas(content)
+        bbox = draw.textbbox((0, 0), rendered, font=text_font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        ty = line_top_y + (line_h - th) // 2 - bbox[1]
+        draw.text((cur_x + 2, ty + 2), rendered, fill=(0, 0, 0, 235), font=text_font)
+        draw.text((cur_x, ty), rendered, fill=(255, 255, 255, 255), font=text_font)
+        cur_x += tw
+
+
 def draw_centered_text(draw: ImageDraw.ImageDraw, cx: int, cy: int, text: str, font: ImageFont.ImageFont, fill) -> None:
     rendered = _shape_text_for_canvas(text)
     bbox = draw.textbbox((0, 0), rendered, font=font)
@@ -552,7 +650,13 @@ def draw_centered_text(draw: ImageDraw.ImageDraw, cx: int, cy: int, text: str, f
     draw.text((cx - tw // 2, cy - th // 2 - bbox[1]), rendered, fill=fill, font=font)
 
 
-def _wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, max_width: int) -> list:
+def _wrap_text_lines(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    text_font: ImageFont.ImageFont,
+    emoji_font,
+    max_width: int,
+) -> list:
     paragraphs = text.splitlines() if text.splitlines() else [text]
     lines = []
 
@@ -565,9 +669,7 @@ def _wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.Image
         cur_line = ""
         for word in words:
             candidate = f"{cur_line} {word}".strip() if cur_line else word
-            rendered_cand = _shape_text_for_canvas(candidate)
-            bbox = draw.textbbox((0, 0), rendered_cand, font=font)
-            w = bbox[2] - bbox[0]
+            w, _ = _measure_mixed_line(draw, candidate, text_font, emoji_font)
             if w <= max_width or not cur_line:
                 cur_line = candidate
             else:
@@ -584,7 +686,7 @@ def _wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.Image
 
 
 async def build_confession_card_file(confession_text: str) -> discord.File:
-    await asyncio.to_thread(ensure_font_file_exists)
+    await asyncio.to_thread(ensure_fonts_ready_sync)
 
     bg_path = (CONFESSION_BG_IMAGE or "").strip()
     if bg_path and os.path.exists(bg_path):
@@ -603,61 +705,56 @@ async def build_confession_card_file(confession_text: str) -> discord.File:
     box_x1 = int(w * 0.84)
     box_y1 = int(h * 0.77)
 
-    draw.rounded_rectangle(
-        [box_x0, box_y0, box_x1, box_y1],
-        radius=int(min(w, h) * 0.03),
-        fill=(14, 15, 18, 150),
-    )
-
-    inner_w = max(180, int((box_x1 - box_x0) * 0.85))
-    inner_h = max(160, int((box_y1 - box_y0) * 0.82))
+    inner_w = max(180, int((box_x1 - box_x0) * 0.86))
+    inner_h = max(160, int((box_y1 - box_y0) * 0.84))
     box_cx = (box_x0 + box_x1) // 2
     box_cy = (box_y0 + box_y1) // 2
 
     raw_clean = (confession_text or "").strip() or "اعتراف"
 
-    chosen_font = load_font(44, bold=True)
-    wrapped_lines = _wrap_text_lines(draw, raw_clean, chosen_font, inner_w)
+    chosen_font = load_font(46, bold=True)
+    chosen_emoji_font = load_emoji_font(46)
+    wrapped_lines = _wrap_text_lines(draw, raw_clean, chosen_font, chosen_emoji_font, inner_w)
 
-    for font_size in range(52, 20, -4):
+    for font_size in range(54, 22, -4):
         test_font = load_font(font_size, bold=True)
-        test_lines = _wrap_text_lines(draw, raw_clean, test_font, inner_w)
-        line_step = int(font_size * 1.45)
+        test_emoji = load_emoji_font(font_size)
+        test_lines = _wrap_text_lines(draw, raw_clean, test_font, test_emoji, inner_w)
+        line_step = int(font_size * 1.48)
         total_h = len(test_lines) * line_step
         max_w = max(
-            (
-                draw.textbbox((0, 0), _shape_text_for_canvas(ln), font=test_font)[2]
-                - draw.textbbox((0, 0), _shape_text_for_canvas(ln), font=test_font)[0]
-            )
+            _measure_mixed_line(draw, ln, test_font, test_emoji)[0]
             for ln in test_lines
         )
         if total_h <= inner_h and max_w <= inner_w:
             chosen_font = test_font
+            chosen_emoji_font = test_emoji
             wrapped_lines = test_lines
             break
     else:
-        chosen_font = load_font(24, bold=True)
-        wrapped_lines = _wrap_text_lines(draw, raw_clean, chosen_font, inner_w)
+        chosen_font = load_font(26, bold=True)
+        chosen_emoji_font = load_emoji_font(26)
+        wrapped_lines = _wrap_text_lines(draw, raw_clean, chosen_font, chosen_emoji_font, inner_w)
 
-    font_sz = getattr(chosen_font, "size", 32)
-    if font_sz < 16:
-        font_sz = 32
-    line_step = int(font_sz * 1.45)
+    font_sz = getattr(chosen_font, "size", 36)
+    if font_sz < 18:
+        font_sz = 36
+    line_step = int(font_sz * 1.48)
     total_text_h = len(wrapped_lines) * line_step
     start_y = box_cy - total_text_h // 2
 
     for idx, line in enumerate(wrapped_lines):
         if not line:
             continue
-        rendered_line = _shape_text_for_canvas(line)
-        bbox = draw.textbbox((0, 0), rendered_line, font=chosen_font)
-        lw = bbox[2] - bbox[0]
-        lh = bbox[3] - bbox[1]
-        lx = box_cx - lw // 2
-        ly = start_y + idx * line_step + (line_step - lh) // 2 - bbox[1]
-
-        draw.text((lx + 2, ly + 2), rendered_line, fill=(0, 0, 0, 230), font=chosen_font)
-        draw.text((lx, ly), rendered_line, fill=(255, 255, 255, 255), font=chosen_font)
+        _draw_mixed_line_centered(
+            draw=draw,
+            box_cx=box_cx,
+            line_top_y=start_y + idx * line_step,
+            line_h=line_step,
+            line=line,
+            text_font=chosen_font,
+            emoji_font=chosen_emoji_font,
+        )
 
     rgb_img = img.convert("RGB")
     buf = io.BytesIO()
@@ -2476,7 +2573,7 @@ async def on_ready() -> None:
     reminders_store = load_reminders_data()
     staff_monitoring_store = load_staff_monitoring_data()
 
-    await asyncio.to_thread(ensure_font_file_exists)
+    await asyncio.to_thread(ensure_fonts_ready_sync)
 
     bot.add_view(ZajelPanelView())
     bot.add_view(AdminControlPanelView())
@@ -3769,7 +3866,7 @@ async def remove_one_warning_command(ctx: commands.Context, member=None) -> None
     await ctx.send(f"تم تحديث تحذيرات {target.mention} في {warnings_channel.mention} لتصبح ({new_count}).")
 
 
-@bot.command(name="الغاء التحذيرات", aliases=["الغاء_التحذيرات", "الغاءتحذيرات", "إلغاء التحذيرات", "إلغاء_التحذير", "إلغاءتحذيرات"])
+@bot.command(name="الغاء التحذيرات", aliases=["الغاء_التحذيرات", "الغاءتحذيرات", "إلغاء التحذيرات", "إلغاءتحذيرات"])
 @commands.guild_only()
 @is_management_or_high_staff_check()
 async def clear_all_warnings_command(ctx: commands.Context, member=None) -> None:
