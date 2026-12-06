@@ -20,6 +20,7 @@ load_dotenv()
 TOKEN_ENV_VAR = "TOKEN"
 ALLOWED_ROLE_NAME = "high staff"
 MANAGEMENT_ROLE_NAME = "management"
+MEMBER_ROLE_NAME = "membar"
 JAIL_CHANNEL_NAME = "jail-chat"
 JAIL_ROLE_NAME = "jail"
 JAILED_ROLES_FILE = "jailed_roles.json"
@@ -30,12 +31,22 @@ EXTRA_POINTS_FILE = "extra_points.json"
 ACTIVITY_HISTORY_FILE = "server_activity_history.json"
 REMINDERS_FILE = "reminders_data.json"
 STAFF_MONITORING_FILE = "staff_monitoring_weekly.json"
+STAFF_SYSTEM_FILE = "staff_leaderboard_system.json"
 ADMIN_DUTY_LOG_CHANNEL_NAME = "لوق-الادارة"
 ADMIN_REQUESTS_CHANNEL_NAME = "طلبات-الادارة"
 ZAJEL_CONFESSION_LOG_CHANNEL_NAME = "لوق-زاجل-اعتراف"
 SERVER_REPORT_LOG_CHANNEL_NAME = "لوق-التقرير"
 STAFF_MONITORING_CHANNEL_NAME = "رقابة-الإدارة"
 DEFAULT_TIMEZONE = "Africa/Khartoum"
+
+STAFF_RANK_TIERS = [
+    ("t.", 30),
+    ("c.", 50),
+    ("h.", 70),
+    ("A.", 100),
+    ("E.", 150),
+    ("S.", 200),
+]
 
 IMAGE_URL_PATTERN = re.compile(r"(https?://\S+\.(?:png|jpe?g|webp|gif)(?:\?\S*)?)", re.IGNORECASE)
 
@@ -179,6 +190,16 @@ def save_staff_monitoring_data(data: dict) -> None:
     save_json_dict(STAFF_MONITORING_FILE, data)
 
 
+def load_staff_system_data() -> dict:
+    raw = load_json_dict(STAFF_SYSTEM_FILE, {})
+    raw.setdefault("guilds", {})
+    return raw
+
+
+def save_staff_system_data(data: dict) -> None:
+    save_json_dict(STAFF_SYSTEM_FILE, data)
+
+
 def has_high_staff_role(member: discord.abc.User) -> bool:
     if not isinstance(member, discord.Member):
         return False
@@ -255,6 +276,339 @@ def _empty_day_record() -> dict:
         "server_minutes": 0,
         "ticket_claims": 0,
     }
+
+
+def _get_staff_guild_state(guild_id: int) -> dict:
+    guilds_map = staff_system_store.setdefault("guilds", {})
+    st = guilds_map.get(str(guild_id))
+    if not isinstance(st, dict):
+        st = {
+            "current_week": 5,
+            "week_start_epoch": 5,
+            "last_sunday_reset_key": "",
+            "board_channel_id": None,
+            "board_message_id": None,
+            "weekly_reset_channel_id": None,
+            "leave_decision_channel_id": None,
+            "points": {},
+            "weeks_archive": {},
+        }
+        guilds_map[str(guild_id)] = st
+    st.setdefault("current_week", 5)
+    st.setdefault("week_start_epoch", 5)
+    st.setdefault("last_sunday_reset_key", "")
+    st.setdefault("board_channel_id", None)
+    st.setdefault("board_message_id", None)
+    st.setdefault("weekly_reset_channel_id", None)
+    st.setdefault("leave_decision_channel_id", None)
+    st.setdefault("points", {})
+    st.setdefault("weeks_archive", {})
+    return st
+
+
+def _add_staff_leaderboard_points(guild: discord.Guild, member_id: int, delta_pts: int) -> int:
+    if delta_pts == 0:
+        st = _get_staff_guild_state(guild.id)
+        return int(st["points"].get(str(member_id), 0))
+    st = _get_staff_guild_state(guild.id)
+    cur = int(st["points"].get(str(member_id), 0))
+    new_val = max(0, cur + int(delta_pts))
+    st["points"][str(member_id)] = new_val
+    save_staff_system_data(staff_system_store)
+    return new_val
+
+
+def _get_staff_leaderboard_points(guild_id: int, member_id: int) -> int:
+    st = _get_staff_guild_state(guild_id)
+    return int(st["points"].get(str(member_id), 0))
+
+
+def _find_staff_rank_role(guild: discord.Guild, rank_label: str):
+    target_clean = rank_label.strip().rstrip(".").lower()
+    for r in guild.roles:
+        r_clean = r.name.strip().rstrip(".").lower()
+        if r_clean == target_clean:
+            return r
+    return None
+
+
+def _get_member_staff_rank_index(member: discord.Member):
+    for idx, (label, _) in enumerate(STAFF_RANK_TIERS):
+        role = _find_staff_rank_role(member.guild, label)
+        if role is not None and role in member.roles:
+            return idx
+    return None
+
+
+async def _promote_eligible_staff_members(guild: discord.Guild) -> list:
+    st = _get_staff_guild_state(guild.id)
+    cur_week = int(st.get("current_week", 5))
+    start_week = int(st.get("week_start_epoch", 5))
+    if (cur_week - start_week) < 3:
+        return []
+
+    promoted_summary = []
+    for m in guild.members:
+        if m.bot or not has_management_role(m):
+            continue
+        pts = _get_staff_leaderboard_points(guild.id, m.id)
+        target_idx = None
+        for idx, (_, req_pts) in enumerate(STAFF_RANK_TIERS):
+            if pts >= req_pts:
+                target_idx = idx
+        if target_idx is None:
+            continue
+
+        cur_idx = _get_member_staff_rank_index(m)
+        if cur_idx is not None and target_idx <= cur_idx:
+            continue
+
+        new_label, _ = STAFF_RANK_TIERS[target_idx]
+        new_role = _find_staff_rank_role(guild, new_label)
+        if new_role is None:
+            try:
+                new_role = await guild.create_role(name=new_label, reason="ترقية تلقائية لرتب الإدارة")
+            except discord.Forbidden:
+                continue
+
+        if new_role >= guild.me.top_role:
+            continue
+
+        try:
+            old_rank_roles = []
+            for lbl, _ in STAFF_RANK_TIERS:
+                rr = _find_staff_rank_role(guild, lbl)
+                if rr is not None and rr != new_role and rr in m.roles and rr < guild.me.top_role:
+                    old_rank_roles.append(rr)
+            if old_rank_roles:
+                await m.remove_roles(*old_rank_roles, reason="ترقية إدارية تلقائية كل 3 أسابيع")
+            if new_role not in m.roles:
+                await m.add_roles(new_role, reason="ترقية إدارية تلقائية كل 3 أسابيع")
+            promoted_summary.append(f"{m.mention} → **{new_role.mention}**")
+        except discord.Forbidden:
+            continue
+
+    return promoted_summary
+
+
+def _build_live_staff_panel_embed(guild: discord.Guild) -> discord.Embed:
+    st = _get_staff_guild_state(guild.id)
+    week_num = int(st.get("current_week", 5))
+    mgmt_members = [m for m in guild.members if not m.bot and has_management_role(m)]
+    mgmt_members.sort(key=lambda m: _get_staff_leaderboard_points(guild.id, m.id), reverse=True)
+
+    lines = []
+    for idx, m in enumerate(mgmt_members, start=1):
+        pts = _get_staff_leaderboard_points(guild.id, m.id)
+        lines.append(f"{idx}. {m.mention} - {pts}")
+
+    desc_body = "\n".join(lines) if lines else "لا يوجد أعضاء برول management حالياً."
+    legend_line = "td1 rpd2 inv2 ev10 ad3 cd4 ed3 rct1 - صوت ساعة=2"
+    embed = discord.Embed(
+        title=f"🏆 LIVE STAFF PANEL - الأسبوع {week_num}",
+        description=f"{desc_body}\n\n{legend_line}",
+        color=discord.Color.dark_theme(),
+    )
+    return embed
+
+
+async def refresh_live_staff_panel(guild: discord.Guild) -> None:
+    st = _get_staff_guild_state(guild.id)
+    ch_id = st.get("board_channel_id")
+    msg_id = st.get("board_message_id")
+    if not ch_id:
+        return
+    ch = guild.get_channel(int(ch_id))
+    if not isinstance(ch, discord.TextChannel):
+        return
+
+    embed = _build_live_staff_panel_embed(guild)
+    if msg_id:
+        try:
+            msg = await ch.fetch_message(int(msg_id))
+            await msg.edit(embed=embed)
+            return
+        except Exception:
+            pass
+
+    try:
+        sent = await ch.send(embed=embed)
+        st["board_message_id"] = sent.id
+        save_staff_system_data(staff_system_store)
+    except discord.Forbidden:
+        pass
+
+
+def _build_week_snapshot_rows(guild: discord.Guild, week_num: int) -> list:
+    st = _get_staff_guild_state(guild.id)
+    archive = st.get("weeks_archive", {}).get(str(week_num))
+    if isinstance(archive, list) and archive:
+        return archive
+
+    mgmt_members = [m for m in guild.members if not m.bot and has_management_role(m)]
+    mgmt_members.sort(key=lambda m: _get_staff_leaderboard_points(guild.id, m.id), reverse=True)
+    rows = []
+    for m in mgmt_members:
+        pts = _get_staff_leaderboard_points(guild.id, m.id)
+        rank_idx = _get_member_staff_rank_index(m)
+        if rank_idx is None:
+            rank_idx = 0
+        rank_label, req_pts = STAFF_RANK_TIERS[min(rank_idx, len(STAFF_RANK_TIERS) - 1)]
+        passed = pts >= req_pts
+        rows.append({
+            "user_id": m.id,
+            "display_name": m.display_name,
+            "points": pts,
+            "rank_label": rank_label,
+            "req_pts": req_pts,
+            "passed": passed,
+        })
+    return rows
+
+
+def _format_week_report_embeds(guild: discord.Guild, week_num: int, mention_all_mgmt: bool = False) -> tuple:
+    rows = _build_week_snapshot_rows(guild, week_num)
+    mgmt_members = [m for m in guild.members if not m.bot and has_management_role(m)]
+    mentions_header = " ".join(m.mention for m in mgmt_members) if mention_all_mgmt and mgmt_members else ""
+
+    if not rows:
+        emb = discord.Embed(
+            title=f"نقاط الأسبوع {week_num}",
+            description="لا توجد بيانات مسجلة لهذا الأسبوع.",
+            color=discord.Color.gold(),
+            timestamp=discord.utils.utcnow(),
+        )
+        return mentions_header, [emb]
+
+    lines = []
+    for idx, r in enumerate(rows, start=1):
+        uid = int(r.get("user_id", 0))
+        dname = str(r.get("display_name", uid))
+        pts = int(r.get("points", 0))
+        r_lbl = str(r.get("rank_label", "t."))
+        req_p = int(r.get("req_pts", 30))
+        mark_emoji = "✅" if r.get("passed") else "❌"
+        lines.append(f"**{idx}.** <@{uid}> (**{dname}**) — **{pts}** نقطة | رتبة `{r_lbl}` ({req_p}) {mark_emoji}")
+
+    chunks = []
+    cur = []
+    cur_len = 0
+    for ln in lines:
+        add_l = len(ln) + (1 if cur else 0)
+        if cur_len + add_l > 3800:
+            chunks.append("\n".join(cur))
+            cur = [ln]
+            cur_len = len(ln)
+        else:
+            cur.append(ln)
+            cur_len += add_l
+    if cur:
+        chunks.append("\n".join(cur))
+
+    embeds = []
+    for i, c_txt in enumerate(chunks, start=1):
+        t_str = f"نقاط الأسبوع {week_num}" if len(chunks) == 1 else f"نقاط الأسبوع {week_num} ({i}/{len(chunks)})"
+        embeds.append(
+            discord.Embed(
+                title=t_str,
+                description=c_txt,
+                color=discord.Color.gold(),
+                timestamp=discord.utils.utcnow(),
+            )
+        )
+    return mentions_header, embeds
+
+
+async def perform_weekly_sunday_reset(guild: discord.Guild, force: bool = False) -> bool:
+    tz = get_guild_timezone(guild.id)
+    now_local = discord.utils.utcnow().astimezone(tz)
+    sunday_key = now_local.date().isoformat()
+    st = _get_staff_guild_state(guild.id)
+
+    if not force:
+        if now_local.weekday() != 6:
+            return False
+        if st.get("last_sunday_reset_key") == sunday_key:
+            return False
+
+    cur_week = int(st.get("current_week", 5))
+    snapshot_rows = _build_week_snapshot_rows(guild, cur_week)
+    st.setdefault("weeks_archive", {})[str(cur_week)] = snapshot_rows
+
+    target_ch = None
+    if st.get("weekly_reset_channel_id"):
+        ch_obj = guild.get_channel(int(st["weekly_reset_channel_id"]))
+        if isinstance(ch_obj, discord.TextChannel):
+            target_ch = ch_obj
+    if target_ch is None:
+        target_ch = get_manual_log_channel(guild, 3) or get_manual_log_channel(guild, 4)
+
+    content_txt, report_embeds = _format_week_report_embeds(guild, cur_week, mention_all_mgmt=True)
+    if target_ch is not None:
+        try:
+            for idx_e, emb in enumerate(report_embeds):
+                if idx_e == 0 and content_txt:
+                    await target_ch.send(
+                        content=f"**نقاط الأسبوع {cur_week}**\n{content_txt}",
+                        embed=emb,
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    )
+                else:
+                    await target_ch.send(embed=emb)
+        except discord.Forbidden:
+            pass
+
+    st["points"] = {}
+    st["current_week"] = cur_week + 1
+    st["last_sunday_reset_key"] = sunday_key
+    save_staff_system_data(staff_system_store)
+
+    promoted = await _promote_eligible_staff_members(guild)
+    if promoted and target_ch is not None:
+        try:
+            await target_ch.send(
+                embed=discord.Embed(
+                    title="ترقيات الإدارة التلقائية (كل 3 أسابيع)",
+                    description="\n".join(promoted),
+                    color=discord.Color.green(),
+                )
+            )
+        except discord.Forbidden:
+            pass
+
+    await refresh_live_staff_panel(guild)
+    return True
+
+
+def parse_staff_point_tokens(content: str) -> int:
+    text = (content or "").strip().lower()
+    if not text:
+        return 0
+
+    total_pts = 0
+    tokens = re.findall(r"([a-z]+)\s*(\d*)", text)
+    for code, num_str in tokens:
+        count = int(num_str) if num_str.isdigit() else 1
+        if count <= 0:
+            continue
+        if code == "td":
+            total_pts += count * 1
+        elif code == "rpd":
+            total_pts += count * 2
+        elif code == "inv":
+            total_pts += count * 2
+        elif code == "ev":
+            total_pts += count * 10
+        elif code == "ad":
+            total_pts += count * 3
+        elif code == "cd":
+            total_pts += count * 4
+        elif code == "ed":
+            total_pts += count * 3
+        elif code == "rct":
+            total_pts += count * 1
+
+    return total_pts
 
 
 def get_weekly_mgmt_record(guild_id: int, member_id: int) -> dict:
@@ -973,7 +1327,6 @@ class ZajelPhotoRecipientModal(discord.ui.Modal, title="إرسال صورة عب
             if discord_file is not None:
                 discord_file.fp.seek(0)
                 await target.send(
-                    content="وصلك صورة من عضو 🤍",
                     embed=dm_embed,
                     file=discord_file,
                     view=ZajelIncomingMessageView(
@@ -984,7 +1337,6 @@ class ZajelPhotoRecipientModal(discord.ui.Modal, title="إرسال صورة عب
                 )
             else:
                 await target.send(
-                    content="وصلك صورة من عضو 🤍",
                     embed=dm_embed,
                     view=ZajelIncomingMessageView(
                         guild_id=guild.id,
@@ -1101,6 +1453,112 @@ class ZajelPanelView(discord.ui.View):
         if interaction.guild is not None and interaction.channel is not None:
             zajel_panel_channels[(interaction.guild.id, interaction.user.id)] = interaction.channel.id
         await interaction.response.send_modal(ZajelSendModal(kind_label="اعتراف", prompt_prefix="وصلك اعتراف من عضو 🤍"))
+
+
+class FireStaffMemberView(discord.ui.View):
+    def __init__(self, target_user_id: int):
+        super().__init__(timeout=None)
+        self.target_user_id = target_user_id
+
+    @discord.ui.button(label="فصل", style=discord.ButtonStyle.danger, custom_id="sudanship_fire_low_rank_btn")
+    async def fire_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not has_high_staff_role(interaction.user):
+            await interaction.response.send_message("هذا الزر مخصص لرول high staff فقط.", ephemeral=True)
+            return
+        guild = interaction.guild
+        if guild is None:
+            return
+        member = guild.get_member(self.target_user_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(self.target_user_id)
+            except Exception:
+                member = None
+        if member is None:
+            await interaction.response.send_message("العضو غير موجود في السيرفر.", ephemeral=True)
+            return
+
+        await _execute_fire_staff_member(guild, member, interaction.user)
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                item.disabled = True
+        try:
+            await interaction.response.edit_message(view=self)
+        except discord.HTTPException:
+            pass
+
+
+class LeaveRequestDecisionView(discord.ui.View):
+    def __init__(self, requester_id: int, duration_text: str, reason_text: str):
+        super().__init__(timeout=None)
+        self.requester_id = requester_id
+        self.duration_text = duration_text
+        self.reason_text = reason_text
+
+    async def _handle_decision(self, interaction: discord.Interaction, approved: bool) -> None:
+        if not has_high_staff_role(interaction.user):
+            await interaction.response.send_message("هذا القرار مخصص لرول high staff فقط.", ephemeral=True)
+            return
+
+        guild = interaction.guild
+        if guild is None:
+            return
+
+        requester = guild.get_member(self.requester_id)
+        if requester is None:
+            try:
+                requester = await guild.fetch_member(self.requester_id)
+            except Exception:
+                requester = None
+
+        if approved:
+            dm_msg = "تم مراجعة طلبك والموافقة على الاجازة"
+            side_msg = f"{requester.mention if requester else f'<@{self.requester_id}>'} تم مراجعة طلبك والموافقة على الاجازة"
+            status_label = "تمت الموافقة"
+            emb_color = discord.Color.green()
+        else:
+            dm_msg = "تم مراجعة طلبك ولم يوافقو علي الاجازة"
+            side_msg = f"{requester.mention if requester else f'<@{self.requester_id}>'} تم مراجعة طلبك ولم يوافقو علي الاجازة"
+            status_label = "تم الإلغاء / الرفض"
+            emb_color = discord.Color.red()
+
+        if requester is not None:
+            try:
+                await requester.send(dm_msg)
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+
+        st = _get_staff_guild_state(guild.id)
+        side_ch_id = st.get("leave_decision_channel_id")
+        if side_ch_id:
+            side_ch = guild.get_channel(int(side_ch_id))
+            if isinstance(side_ch, discord.TextChannel):
+                try:
+                    await side_ch.send(
+                        content=side_msg,
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    )
+                except discord.Forbidden:
+                    pass
+
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                item.disabled = True
+
+        updated_emb = interaction.message.embeds[0] if interaction.message and interaction.message.embeds else None
+        if updated_emb is not None:
+            updated_emb.color = emb_color
+            updated_emb.add_field(name="حالة القرار", value=f"{status_label} بواسطة {interaction.user.mention}", inline=False)
+
+        await interaction.response.edit_message(embed=updated_emb, view=self)
+
+    @discord.ui.button(label="تاكيد", style=discord.ButtonStyle.success, custom_id="sudanship_leave_confirm_btn")
+    async def confirm_leave(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._handle_decision(interaction, approved=True)
+
+    @discord.ui.button(label="الغاء", style=discord.ButtonStyle.danger, custom_id="sudanship_leave_cancel_btn")
+    async def cancel_leave(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._handle_decision(interaction, approved=False)
 
 
 class BroadcastConfirmationView(discord.ui.View):
@@ -1220,13 +1678,22 @@ class AdminLeaveModal(discord.ui.Modal, title="طلب اجازة"):
         guild = interaction.guild
         if guild is None:
             return
+        dur_val = self.duration_input.value.strip()
+        rsn_val = self.reason_input.value.strip()
         req_ch = get_manual_log_channel(guild, 2)
         if req_ch is not None:
             emb = discord.Embed(title="طلب اجازة اداري", color=discord.Color.gold(), timestamp=discord.utils.utcnow())
             emb.add_field(name="الاداري", value=f"{interaction.user.mention} ({interaction.user.display_name})", inline=False)
-            emb.add_field(name="المدة", value=self.duration_input.value.strip(), inline=True)
-            emb.add_field(name="السبب", value=self.reason_input.value.strip(), inline=False)
-            await req_ch.send(embed=emb)
+            emb.add_field(name="المدة", value=dur_val, inline=True)
+            emb.add_field(name="السبب", value=rsn_val, inline=False)
+            await req_ch.send(
+                embed=emb,
+                view=LeaveRequestDecisionView(
+                    requester_id=interaction.user.id,
+                    duration_text=dur_val,
+                    reason_text=rsn_val,
+                ),
+            )
         await interaction.response.send_message("تم ارسال طلب الاجازة للادارة العليا بنجاح.", ephemeral=True)
 
 
@@ -1248,6 +1715,19 @@ class AdminComplaintModal(discord.ui.Modal, title="تقديم شكوي"):
         await interaction.response.send_message("تم رفع شكواك للادارة العليا بسرية تامة.", ephemeral=True)
 
 
+def _get_accumulated_duty_voice_seconds(guild_id: int, member_id: int) -> int:
+    key = (guild_id, member_id)
+    duty = active_admin_duties.get(key)
+    if not duty:
+        return 0
+    saved_secs = int(duty.get("accumulated_voice_secs", 0))
+    live_session_secs = 0
+    if key in voice_join_times:
+        joined_at, _ = voice_join_times[key]
+        live_session_secs = max(0, int((discord.utils.utcnow() - joined_at).total_seconds()))
+    return saved_secs + live_session_secs
+
+
 class AdminControlPanelView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -1261,23 +1741,29 @@ class AdminControlPanelView(discord.ui.View):
 
         key = (guild.id, interaction.user.id)
         now = discord.utils.utcnow()
+        existing = active_admin_duties.get(key)
+        carried_secs = int(existing.get("accumulated_voice_secs", 0)) if existing else 0
+        was_completed = bool(existing.get("completed")) if existing else False
+
         active_admin_duties[key] = {
             "start_time": now,
-            "start_voice_secs": _get_live_voice_seconds(guild.id, interaction.user.id),
-            "start_chat_msgs": chat_msg_counts.get(key, 0),
+            "accumulated_voice_secs": carried_secs,
+            "checkin_point_awarded": True,
             "panel_channel_id": interaction.channel.id if interaction.channel else None,
-            "completed": False,
+            "completed": was_completed,
             "overdue_reported": False,
         }
         no_checkin_reported.discard(key)
+        _add_staff_leaderboard_points(guild, interaction.user.id, 1)
 
+        remaining_mins = max(0, (3600 - carried_secs + 59) // 60)
         tasks_embed = discord.Embed(
-            title="تم تسجيل بدء الشفت — المهام اليومية",
+            title="تم تسجيل بدء الشفت — المهمة اليومية",
             description=(
-                "لن يُحتسب لك حضور (.ح) إلا بعد إتمام المهام المطلوبة:\n"
-                "1. التواجد في voice لمدة ساعة\n"
-                "2. تحريك chat لمدة 10 دقائق\n\n"
-                "إذا لم تكتمل المهام يُسجل لك غياب (.غ)."
+                "لن يُحتسب لك حضور (.ح) إلا بعد إتمام المهمة المطلوبة:\n"
+                "• التواجد في voice لمدة ساعة (يتم تخزين دقائق تواجدك تلقائياً عند الخروج واستكمالها لاحقاً)\n\n"
+                f"المتبقي لك حالياً: **{remaining_mins}** دقيقة.\n"
+                "إذا لم تكتمل المهمة يُسجل لك غياب (.غ)."
             ),
             color=discord.Color.blue(),
             timestamp=now,
@@ -1307,9 +1793,8 @@ class AdminControlPanelView(discord.ui.View):
             description=(
                 "## دليل وشرح مهام الادارة في sudanship\n\n"
                 "1.تسجيل الحضور:اظغط تسجيل حضور قبل بدء شفتك لحسب البوت مهامك\n"
-                "2.المهام اليومية:\n"
-                ".*التواجد في الفويس لمدة ساعة\n"
-                ".*تحريك الشات لمدة 10 دقائق\n"
+                "2.المهمة اليومية:\n"
+                ".*التواجد في الفويس لمدة ساعة (يُخزن وقتك تلقائياً عند الخروج)\n"
                 "3.تسجيل النقاط على point\n"
                 "4.يمنع الاساءة للاعضاء او مضايقتهم\n"
                 "5.يمنع استخدام timeout او ban الا للضرورة\n"
@@ -1377,6 +1862,7 @@ extra_points_store = load_extra_points()
 activity_history = load_activity_history()
 reminders_store = load_reminders_data()
 staff_monitoring_store = load_staff_monitoring_data()
+staff_system_store = load_staff_system_data()
 RESTRICTED_CHAT_GUILDS = set()
 INVITE_CACHE = {}
 active_admin_duties = {}
@@ -1779,21 +2265,15 @@ async def _check_and_complete_admin_duty(guild: discord.Guild, member_id: int) -
     if not duty or duty.get("completed"):
         return
 
-    now = discord.utils.utcnow()
-    cur_voice_secs = _get_live_voice_seconds(guild.id, member_id)
-    voice_gained = cur_voice_secs - duty["start_voice_secs"]
-    chat_msgs_gained = chat_msg_counts.get(key, 0) - duty["start_chat_msgs"]
-    chat_span_secs = (now - duty["start_time"]).total_seconds() if chat_msgs_gained >= 2 else 0
-
-    voice_done = voice_gained >= 3600
-    chat_done = chat_msgs_gained >= 5 and chat_span_secs >= 600
-
-    if not (voice_done and chat_done):
+    total_duty_voice_secs = _get_accumulated_duty_voice_seconds(guild.id, member_id)
+    if total_duty_voice_secs < 3600:
         return
 
+    now = discord.utils.utcnow()
     duty["completed"] = True
+    duty["accumulated_voice_secs"] = total_duty_voice_secs
     duty["end_time"] = now
-    elapsed_mins = max(1, int((now - duty["start_time"]).total_seconds() // 60))
+    elapsed_mins = max(1, total_duty_voice_secs // 60)
     member = guild.get_member(member_id)
 
     if member is not None and has_management_role(member):
@@ -1802,7 +2282,7 @@ async def _check_and_complete_admin_duty(guild: discord.Guild, member_id: int) -
     try:
         panel_ch = guild.get_channel(duty["panel_channel_id"])
         if isinstance(panel_ch, discord.TextChannel) and member is not None:
-            notice = await panel_ch.send(f"{member.mention} المهام اكتملت بنجاح وتم تسجيل حضورك (.ح).")
+            notice = await panel_ch.send(f"{member.mention} المهمة اكتملت بنجاح وتم تسجيل حضورك (.ح).")
             await asyncio.sleep(8)
             try:
                 await notice.delete()
@@ -1817,16 +2297,16 @@ async def _check_and_complete_admin_duty(guild: discord.Guild, member_id: int) -
         end_str = _format_khartoum_time(now)
         log_embed = discord.Embed(
             title="سجل إتمام مهام الإدارة اليومية (.ح)",
-            description=f"أتم الإداري {member.mention if member else f'<@{member_id}>'} جميع مهامه اليومية.",
+            description=f"أتم الإداري {member.mention if member else f'<@{member_id}>'} مهمة التواجد في الفويس لمدة ساعة.",
             color=discord.Color.green(),
             timestamp=now,
         )
         log_embed.add_field(name="الاسم", value=member.display_name if member else str(member_id), inline=True)
         log_embed.add_field(name="المنشن", value=member.mention if member else f"<@{member_id}>", inline=True)
-        log_embed.add_field(name="المدة المستغرقة", value=f"{elapsed_mins} دقيقة", inline=True)
+        log_embed.add_field(name="المدة الفويس المجمعة", value=f"{elapsed_mins} دقيقة", inline=True)
         log_embed.add_field(name="وقت البداية", value=start_str, inline=True)
         log_embed.add_field(name="وقت الانتهاء", value=end_str, inline=True)
-        log_embed.add_field(name="الحالة", value=".ح (فويس ساعة + تحريك شات 10 دقائق)", inline=False)
+        log_embed.add_field(name="الحالة", value=".ح (تواجد ساعة في الفويس)", inline=False)
         try:
             await log_ch.send(embed=log_embed)
         except discord.Forbidden:
@@ -1872,7 +2352,7 @@ async def _process_overdue_admin_reports(guild: discord.Guild, now: datetime.dat
         )
     if overdue_incomplete_mentions:
         sections.append(
-            "**إداريون مسجل عليهم غياب (.غ) لعدم إتمام المهام (فويس ساعة + شات 10 دقائق):**\n"
+            "**إداريون مسجل عليهم غياب (.غ) لعدم إتمام مهمة الفويس (ساعة):**\n"
             + " ".join(overdue_incomplete_mentions)
         )
 
@@ -1885,6 +2365,29 @@ async def _process_overdue_admin_reports(guild: discord.Guild, now: datetime.dat
     try:
         await log_ch.send(embed=report_embed)
     except discord.Forbidden:
+        pass
+
+
+async def _execute_fire_staff_member(guild: discord.Guild, target: discord.Member, actor: discord.abc.User) -> None:
+    member_role = discord.utils.find(lambda r: r.name.strip().lower() == MEMBER_ROLE_NAME.lower(), guild.roles)
+    if member_role is None:
+        try:
+            member_role = await guild.create_role(name=MEMBER_ROLE_NAME, reason="إنشاء رول membar لعضو مفصول من الإدارة")
+        except discord.Forbidden:
+            member_role = None
+
+    removable = [r for r in target.roles if not r.is_default() and r < guild.me.top_role]
+    try:
+        if removable:
+            await target.remove_roles(*removable, reason=f"فصل من الإدارة بواسطة {actor}")
+        if member_role is not None and member_role < guild.me.top_role and member_role not in target.roles:
+            await target.add_roles(member_role, reason=f"منح رول membar بعد الفصل بواسطة {actor}")
+    except discord.Forbidden:
+        pass
+
+    try:
+        await target.send("تم فصلك من ادارة sudanship شكرا لك ونتمني لك التوفيق")
+    except (discord.Forbidden, discord.HTTPException):
         pass
 
 
@@ -1964,6 +2467,7 @@ async def admin_duty_monitor_task() -> None:
 
     for guild in bot.guilds:
         await _process_overdue_admin_reports(guild, now)
+        await perform_weekly_sunday_reset(guild, force=False)
         for m in guild.members:
             if not m.bot:
                 track_member_activity_smartly(guild, m.id)
@@ -1971,6 +2475,17 @@ async def admin_duty_monitor_task() -> None:
 
 @admin_duty_monitor_task.before_loop
 async def before_admin_duty_monitor() -> None:
+    await bot.wait_until_ready()
+
+
+@tasks.loop(seconds=30)
+async def live_staff_panel_task() -> None:
+    for guild in bot.guilds:
+        await refresh_live_staff_panel(guild)
+
+
+@live_staff_panel_task.before_loop
+async def before_live_staff_panel_task() -> None:
     await bot.wait_until_ready()
 
 
@@ -2051,7 +2566,7 @@ async def before_reminders_monitor() -> None:
 
 @bot.event
 async def on_ready() -> None:
-    global jailed_saved_roles, warnings_records, welcome_settings, extra_points_store, activity_history, reminders_store, staff_monitoring_store
+    global jailed_saved_roles, warnings_records, welcome_settings, extra_points_store, activity_history, reminders_store, staff_monitoring_store, staff_system_store
     jailed_saved_roles = load_jailed_roles()
     warnings_records = load_warnings_data()
     welcome_settings = load_welcome_config()
@@ -2059,12 +2574,14 @@ async def on_ready() -> None:
     activity_history = load_activity_history()
     reminders_store = load_reminders_data()
     staff_monitoring_store = load_staff_monitoring_data()
+    staff_system_store = load_staff_system_data()
 
     bot.add_view(ZajelPanelView())
     bot.add_view(AdminControlPanelView())
 
     now = discord.utils.utcnow()
     for g in bot.guilds:
+        _get_staff_guild_state(g.id)
         await _cache_guild_invites(g)
         _sync_management_roster_and_records(g)
         for m in g.members:
@@ -2078,6 +2595,8 @@ async def on_ready() -> None:
         disappearance_radar_task.start()
     if not admin_duty_monitor_task.is_running():
         admin_duty_monitor_task.start()
+    if not live_staff_panel_task.is_running():
+        live_staff_panel_task.start()
     if not roster_and_report_refresh_task.is_running():
         roster_and_report_refresh_task.start()
     if not reminders_monitor_task.is_running():
@@ -2137,6 +2656,17 @@ async def on_message(message: discord.Message) -> None:
 
     if message.guild is not None:
         raw_strip = message.content.strip()
+
+        staff_cmd_match = re.fullmatch(r"staff\s*1", raw_strip, flags=re.IGNORECASE)
+        if staff_cmd_match and isinstance(message.author, discord.Member) and has_high_staff_role(message.author):
+            if isinstance(message.channel, discord.TextChannel):
+                st = _get_staff_guild_state(message.guild.id)
+                st["board_channel_id"] = message.channel.id
+                st["board_message_id"] = None
+                save_staff_system_data(staff_system_store)
+                await refresh_live_staff_panel(message.guild)
+            return
+
         log_match = re.fullmatch(r"log\s*([1-6])", raw_strip, flags=re.IGNORECASE)
         if log_match and isinstance(message.author, discord.Member) and has_high_staff_role(message.author):
             slot_num = int(log_match.group(1))
@@ -2173,8 +2703,29 @@ async def on_message(message: discord.Message) -> None:
 
         chat_msg_counts[(gid, uid)] += 1
         guild_total_messages[gid] += 1
+
+        if guild_total_messages[gid] % 20 == 0 and isinstance(message.author, discord.Member) and has_management_role(message.author):
+            _add_staff_leaderboard_points(message.guild, uid, 1)
+            await refresh_live_staff_panel(message.guild)
+
         if isinstance(message.channel, discord.TextChannel):
             channel_message_counts[(gid, message.channel.id)] += 1
+            ch_name_clean = message.channel.name.strip().lower().replace(" ", "")
+            is_staff_point_channel = ("staff•point" in ch_name_clean) or ("staff·point" in ch_name_clean) or (ch_name_clean == "staffpoint")
+
+            if is_staff_point_channel and isinstance(message.author, discord.Member) and has_management_role(message.author):
+                pts_earned = parse_staff_point_tokens(raw_strip)
+                if pts_earned > 0:
+                    if not _is_mgmt_present_today(message.guild, uid):
+                        await message.channel.send(f"{message.author.mention} لم تسجل حضورك في #staff • management")
+                        return
+                    _add_staff_leaderboard_points(message.guild, uid, pts_earned)
+                    try:
+                        await message.add_reaction("✅")
+                    except discord.HTTPException:
+                        pass
+                    await refresh_live_staff_panel(message.guild)
+
             ch_name_lower = message.channel.name.lower()
             is_ticket_context = (
                 "ticket" in ch_name_lower
@@ -2238,6 +2789,9 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
         else:
             voice_undeafen_seconds[key] += elapsed
 
+        if key in active_admin_duties and not active_admin_duties[key].get("completed"):
+            active_admin_duties[key]["accumulated_voice_secs"] = int(active_admin_duties[key].get("accumulated_voice_secs", 0)) + elapsed
+
     if has_management_role(member):
         if before.channel is not None and before.channel != after.channel and key in mgmt_voice_session_starts:
             sess_start = mgmt_voice_session_starts.pop(key)
@@ -2275,6 +2829,108 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
     track_member_activity_smartly(member.guild, member.id)
     if key in active_admin_duties:
         await _check_and_complete_admin_duty(member.guild, member.id)
+
+
+@bot.command(name="اسبوع", aliases=["أسبوع", "week_channel"])
+@commands.guild_only()
+@is_high_staff_check()
+async def set_weekly_reset_channel_command(ctx: commands.Context, channel_arg: str = None) -> None:
+    ch = _extract_text_channel_from_text(ctx, channel_arg or "") or (ctx.channel if isinstance(ctx.channel, discord.TextChannel) else None)
+    if ch is None:
+        await ctx.send("حدد قناة نصية صالحة مثل: `-اسبوع #القناة`")
+        return
+    st = _get_staff_guild_state(ctx.guild.id)
+    st["weekly_reset_channel_id"] = ch.id
+    save_staff_system_data(staff_system_store)
+    await ctx.send(f"تم تحديد قناة التصفير الأسبوعي كل يوم أحد: {ch.mention} (الأسبوع الحالي: **{st['current_week']}**).")
+
+
+@bot.command(name="كشف_اسبوع", aliases=["كشف_أسبوع", "كشف_الاسبوع"])
+@commands.guild_only()
+@is_high_staff_check()
+async def inspect_week_leaderboard_command(ctx: commands.Context, week_number: int = None) -> None:
+    st = _get_staff_guild_state(ctx.guild.id)
+    target_week = int(week_number) if week_number is not None else int(st.get("current_week", 5))
+    _, embeds = _format_week_report_embeds(ctx.guild, target_week, mention_all_mgmt=False)
+    for emb in embeds:
+        await ctx.send(embed=emb)
+
+
+@bot.command(name="هنا", aliases=["قرار_هنا", "leave_here"])
+@commands.guild_only()
+@is_high_staff_check()
+async def set_leave_decision_here_command(ctx: commands.Context) -> None:
+    if not isinstance(ctx.channel, discord.TextChannel):
+        await ctx.send("هذا الأمر يعمل داخل القنوات النصية فقط.")
+        return
+    st = _get_staff_guild_state(ctx.guild.id)
+    st["leave_decision_channel_id"] = ctx.channel.id
+    save_staff_system_data(staff_system_store)
+    await ctx.send(f"تم تعيين {ctx.channel.mention} لإرسال قرارات التأكيد والإلغاء مع المنشن.")
+
+
+@bot.command(name="انزال", aliases=["إنزال", "demote"])
+@commands.guild_only()
+@is_high_staff_check()
+async def demote_staff_rank_command(ctx: commands.Context, member: discord.Member = None, tiers_count: int = 1) -> None:
+    target = resolve_target_member(ctx, member) if member or (ctx.message and ctx.message.mentions) else None
+    if target is None:
+        await ctx.send("الاستخدام: `-انزال @عضو` أو `-انزال @عضو 2`")
+        return
+
+    cur_idx = _get_member_staff_rank_index(target)
+    if cur_idx is None:
+        await ctx.send(f"العضو {target.mention} لا يحمل أياً من رتب الإدارة (`t.`, `c.`, `h.`, `A.`, `E.`, `S.`).")
+        return
+
+    if cur_idx == 0:
+        low_emb = discord.Embed(
+            description="هذا الاداري يحمل اقل رول",
+            color=discord.Color.red(),
+        )
+        await ctx.send(embed=low_emb, view=FireStaffMemberView(target.id))
+        return
+
+    steps = max(1, int(tiers_count or 1))
+    new_idx = max(0, cur_idx - steps)
+    new_label, _ = STAFF_RANK_TIERS[new_idx]
+    new_role = _find_staff_rank_role(ctx.guild, new_label)
+    if new_role is None:
+        try:
+            new_role = await ctx.guild.create_role(name=new_label, reason="إنزال رتبة إدارية")
+        except discord.Forbidden:
+            await ctx.send(f"تعذر العثور على أو إنشاء رول `{new_label}`.")
+            return
+
+    if new_role >= ctx.guild.me.top_role:
+        await ctx.send(f"ترتيب رول {new_role.mention} أعلى أو مساوٍ لرول البوت.")
+        return
+
+    try:
+        old_roles = []
+        for lbl, _ in STAFF_RANK_TIERS:
+            rr = _find_staff_rank_role(ctx.guild, lbl)
+            if rr is not None and rr != new_role and rr in target.roles and rr < ctx.guild.me.top_role:
+                old_roles.append(rr)
+        if old_roles:
+            await target.remove_roles(*old_roles, reason=f"إنزال رتبة بواسطة {ctx.author}")
+        if new_role not in target.roles:
+            await target.add_roles(new_role, reason=f"إنزال رتبة بواسطة {ctx.author}")
+        await ctx.send(f"تم إنزال رتبة {target.mention} إلى {new_role.mention}.")
+    except discord.Forbidden:
+        await ctx.send("ليس لدى البوت صلاحية كافية لتعديل رتب هذا العضو.")
+
+
+@bot.command(name="فصل", aliases=["fire"])
+@commands.guild_only()
+@is_high_staff_check()
+async def fire_staff_command(ctx: commands.Context, member: discord.Member = None) -> None:
+    target = resolve_target_member(ctx, member) if member or (ctx.message and ctx.message.mentions) else None
+    if target is None:
+        await ctx.send("الاستخدام: `-فصل @عضو`")
+        return
+    await _execute_fire_staff_member(ctx.guild, target, ctx.author)
+    await ctx.send(f"تم فصل {target.mention} من الإدارة وسحب رولاته وإعطاؤه رول `membar`.")
 
 
 def _sanitize_asset_name(raw_name: str, default_prefix: str = "asset") -> str:
@@ -2493,7 +3149,7 @@ async def add_custom_sticker_command(ctx: commands.Context, *, args: str = None)
 @is_high_staff_check()
 async def transfer_members_roles_command(ctx: commands.Context, *, raw_args: str = None) -> None:
     if not raw_args or not raw_args.strip():
-        await ctx.send("الاستخدام: `-نقل @عضو1 @عضو2 .t إلى .C` أو `-نقل @عضو .t إلى .C`")
+        await ctx.send("الاستخدام: `-نقل @عضو @t _ @s`")
         return
 
     guild = ctx.guild
@@ -2507,44 +3163,48 @@ async def transfer_members_roles_command(ctx: commands.Context, *, raw_args: str
                 targets.append(m)
 
     text_without_mentions = re.sub(r"<@!?\d+>", " ", raw_args)
-    parts = re.split(r"\s+(?:إلى|الى|لي|لـ|->|=>|to)\s+", text_without_mentions.strip(), maxsplit=1)
-    if len(parts) != 2:
-        await ctx.send("حدد الرول القديم والرول الجديد بوضوح، مثل: `-نقل @عضو .t إلى .C`")
-        return
-
-    from_tokens = parts[0].strip().split()
-    to_tokens = parts[1].strip().split()
+    parts = re.split(r"\s*_\s*|\s+(?:إلى|الى|لي|لـ|->|=>|to)\s+", text_without_mentions.strip(), maxsplit=1)
 
     from_role = None
-    for tok in reversed(from_tokens):
-        r = _find_role_smart(guild, tok)
-        if r is not None:
-            from_role = r
-            break
-
     to_role = None
-    for tok in to_tokens:
-        r = _find_role_smart(guild, tok)
-        if r is not None:
-            to_role = r
-            break
+
+    if ctx.message and ctx.message.role_mentions:
+        r_mentions = ctx.message.role_mentions
+        if len(r_mentions) >= 2:
+            from_role, to_role = r_mentions[0], r_mentions[1]
+        elif len(r_mentions) == 1:
+            to_role = r_mentions[0]
+
+    if len(parts) == 2:
+        if from_role is None:
+            for tok in reversed(parts[0].strip().split()):
+                r = _find_role_smart(guild, tok)
+                if r is not None:
+                    from_role = r
+                    break
+        if to_role is None:
+            for tok in parts[1].strip().split():
+                r = _find_role_smart(guild, tok)
+                if r is not None:
+                    to_role = r
+                    break
+    else:
+        found_roles = []
+        for tok in raw_args.split():
+            r = _find_role_smart(guild, tok)
+            if r is not None and r not in found_roles:
+                found_roles.append(r)
+        if len(found_roles) >= 2:
+            from_role, to_role = found_roles[0], found_roles[1]
+        elif len(found_roles) == 1:
+            to_role = found_roles[0]
 
     if not targets:
-        for tok in from_tokens:
-            if tok.startswith("@"):
-                clean_name = tok.lstrip("@").strip()
-                if clean_name:
-                    m = await _find_member_smart(guild, clean_name)
-                    if m is not None and m.id not in seen_ids:
-                        seen_ids.add(m.id)
-                        targets.append(m)
-
-    if not targets:
-        await ctx.send("لم أجد أي عضو محدد للنقل.")
+        await ctx.send("لم أجد أي عضو محدد للنقل، استخدم: `-نقل @عضو @t _ @s`")
         return
 
     if to_role is None:
-        await ctx.send(f"لم يتم العثور على الرول الهدف (`{parts[1].strip()}`) ضمن رولات السيرفر.")
+        await ctx.send("لم يتم العثور على الرول الجديد، استخدم: `-نقل @عضو @t _ @s`")
         return
 
     if to_role >= guild.me.top_role:
@@ -2626,7 +3286,7 @@ async def staff_monitoring_command(ctx: commands.Context, member: discord.Member
 
         attendance_done = _is_mgmt_present_today(guild, target_member.id)
         attendance_status = "`.ح` (مكتمل المهام)" if attendance_done else "`.غ` (لم يتم إتمام المهام)"
-        pts = get_total_user_points(guild.id, target_member.id)
+        pts = _get_staff_leaderboard_points(guild.id, target_member.id)
 
         embed = discord.Embed(
             title=f"رقابة الإداري — {target_member.display_name}",
@@ -2672,7 +3332,7 @@ async def staff_monitoring_command(ctx: commands.Context, member: discord.Member
         rec = get_weekly_mgmt_record(guild.id, m.id)
         today_rec = rec.get("today", _empty_day_record())
         att_mark = "`.ح`" if _is_mgmt_present_today(guild, m.id) else "`.غ`"
-        pts = get_total_user_points(guild.id, m.id)
+        pts = _get_staff_leaderboard_points(guild.id, m.id)
         blocks.append(
             f"**{m.mention}** | الحالة اليوم: {att_mark} | النقاط: `{pts}`\n"
             f"• اليوم: فويس `{today_rec.get('voice_joins', 0)}` دخول (`{today_rec.get('voice_minutes', 0)}` د) • رياكت `{today_rec.get('reactions', 0)}` • تكت `{today_rec.get('ticket_claims', 0)}` • رسائل `{today_rec.get('messages', 0)}`\n"
@@ -2727,7 +3387,7 @@ async def management_roster_list_command(ctx: commands.Context) -> None:
         rec = get_weekly_mgmt_record(guild.id, m.id)
         today_rec = rec.get("today", _empty_day_record())
         att_mark = "`.ح`" if _is_mgmt_present_today(guild, m.id) else "`.غ`"
-        pts = get_total_user_points(guild.id, m.id)
+        pts = _get_staff_leaderboard_points(guild.id, m.id)
         sections.append(
             f"**{idx}. {m.mention}** (`{m.display_name}`)\n"
             f"• الحالة اليوم: {att_mark} | النقاط: **`{pts}`**\n"
@@ -2971,19 +3631,44 @@ async def member_info_command(ctx: commands.Context, member=None) -> None:
 @bot.command(name="مسح")
 @commands.guild_only()
 @is_high_staff_check()
-async def clear_command(ctx: commands.Context, amount: int) -> None:
-    if not isinstance(ctx.channel, discord.TextChannel):
-        await ctx.send("هذا الأمر يعمل في القنوات النصية فقط.")
+async def clear_command(ctx: commands.Context, amount_arg: str = "100", channel_arg: str = None) -> None:
+    target_channel = _extract_text_channel_from_text(ctx, channel_arg or "") or _extract_voice_channel_from_text(ctx, channel_arg or "") or ctx.channel
+    if target_channel is None:
+        await ctx.send("تعذر تحديد القناة المستهدفة.")
         return
-    if amount < 1 or amount > 100:
-        await ctx.send("حدد عدداً صحيحاً من 1 إلى 100.")
+
+    raw_amt = (amount_arg or "100").strip().lower()
+    if raw_amt in {"all", "الكل", "لا_محدود", "unlimited"}:
+        limit_val = None
+    elif raw_amt.isdigit():
+        limit_val = max(1, int(raw_amt))
+    else:
+        await ctx.send("الاستخدام: `-مسح 1000` أو `-مسح all`")
         return
+
     try:
         await ctx.message.delete()
     except discord.HTTPException:
         pass
-    deleted = await ctx.channel.purge(limit=amount)
-    notice = await ctx.send(f"تم حذف {len(deleted)} رسالة وتنظيف الشات.")
+
+    deleted_count = 0
+    try:
+        if hasattr(target_channel, "purge"):
+            purged = await target_channel.purge(limit=limit_val, bulk=True)
+            deleted_count = len(purged)
+        else:
+            async for m in target_channel.history(limit=limit_val):
+                try:
+                    await m.delete()
+                    deleted_count += 1
+                    await asyncio.sleep(0.15)
+                except discord.HTTPException:
+                    pass
+    except discord.Forbidden:
+        await ctx.send(f"ليس لدى البوت صلاحية حذف الرسائل في {target_channel.mention}.")
+        return
+
+    notice = await ctx.send(f"تم حذف {deleted_count} رسالة في {target_channel.mention}.")
     await asyncio.sleep(4)
     try:
         await notice.delete()
@@ -3366,10 +4051,14 @@ async def commands_part_one(ctx: commands.Context) -> None:
 async def commands_part_two(ctx: commands.Context) -> None:
     part_two_a = (
         "**الجزء الثاني — الإدارة العليا (اللوحات، التقارير، الرولات):**\n"
+        "• `staff 1` — تثبيت لوحة LIVE STAFF PANEL وتحديثها كل 30 ثانية\n"
+        "• `-اسبوع` / `-كشف_اسبوع 5` — تعيين قناة التصفير يوم الأحد وكشف أسبوع محدد\n"
+        "• `-هنا` — تعيين قناة إرسال قرارات الإجازة مع المنشن\n"
+        "• `-انزال @عضو` / `-فصل @عضو` — إنزال رتبة إداري أو فصله ومنحه membar\n"
         "• `log 1` إلى `log 6` — تعيين قنوات اللوق يدوياً\n"
         "• `-addmj` — رفع صورة أو صورة متحركة كإيموجي للسيرفر\n"
         "• `-addst` — رفع صورة أو صورة متحركة أو ستيكر كستيكر للسيرفر\n"
-        "• `-نقل` — نقل عضو أو عدة أعضاء بين الرولات (مثل `.t` إلى `.C`)\n"
+        "• `-نقل @عضو @t _ @s` — نقل عضو بين الرولات\n"
         "• `-لوحة_زاجل` — إنشاء لوحة زاجل واعتراف وإرسال صورة\n"
         "• `-لوحة_الادارة` — إنشاء لوحة تحكم الإدارة والدوام\n"
         "• `-نشر` — نشر رسالة أو صورة في قناة مثل news أو events\n"
@@ -3385,7 +4074,7 @@ async def commands_part_two(ctx: commands.Context) -> None:
         "• `-msg` — إرسال رسالة خاصة لعضو عبر البوت\n"
         "• `-id` — عرض معرف ID لعضو\n"
         "• `-user` — عرض معلومات حساب العضو ورولاته\n"
-        "• `-مسح` — حذف عدد من الرسائل من القناة\n"
+        "• `-مسح` — حذف رسائل غير محدود في القنوات النصية والصوتية\n"
         "• `-role` / `-roleremove` — إعطاء أو سحب رول من عضو\n"
         "• `-addrole` / `-srole` — إنشاء رول جديد أو سريع\n"
         "• `-roleall` / `-check` — إعطاء رول للجميع أو عرض أعضائه\n"
