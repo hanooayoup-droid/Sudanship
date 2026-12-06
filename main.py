@@ -44,11 +44,10 @@ SERVER_REPORT_LOG_CHANNEL_NAME = "لوق-التقرير"
 STAFF_MONITORING_CHANNEL_NAME = "رقابة-الإدارة"
 DEFAULT_TIMEZONE = "Africa/Khartoum"
 
-# اسم ملف البنر المرفوع في مستودع GitHub
 ZAJIL_BANNER_SOURCE = "zajil-banner.png.jpg"
-
-# اسم ملف صورة خلفية الاعتراف المرفوعة في مستودع GitHub
 CONFESSION_BG_IMAGE = "confession-bg.jpg"
+AUTO_FONT_FILE = "Cairo-Bold.ttf"
+AUTO_FONT_URL = "https://github.com/google/fonts/raw/main/ofl/cairo/Cairo%5Bslnt%2Cwght%5D.ttf"
 
 IMAGE_URL_PATTERN = re.compile(r"(https?://\S+\.(?:png|jpe?g|webp|gif)(?:\?\S*)?)", re.IGNORECASE)
 
@@ -492,8 +491,23 @@ async def _send_management_movement_log(
         pass
 
 
+def ensure_font_file_exists() -> str:
+    if os.path.exists(AUTO_FONT_FILE) and os.path.getsize(AUTO_FONT_FILE) > 10000:
+        return AUTO_FONT_FILE
+    try:
+        data = urllib.request.urlopen(AUTO_FONT_URL, timeout=12).read()
+        if data and len(data) > 10000:
+            with open(AUTO_FONT_FILE, "wb") as f:
+                f.write(data)
+            return AUTO_FONT_FILE
+    except Exception:
+        pass
+    return ""
+
+
 def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     candidates = [
+        AUTO_FONT_FILE,
         "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf" if bold else "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -502,11 +516,19 @@ def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
         "arial.ttf",
     ]
     for path in candidates:
-        if os.path.exists(path):
+        if path and os.path.exists(path):
             try:
                 return ImageFont.truetype(path, size=size)
             except OSError:
                 continue
+
+    downloaded = ensure_font_file_exists()
+    if downloaded:
+        try:
+            return ImageFont.truetype(downloaded, size=size)
+        except OSError:
+            pass
+
     return ImageFont.load_default()
 
 
@@ -520,21 +542,6 @@ def _shape_text_for_canvas(text: str) -> str:
         except Exception:
             pass
     return text
-
-
-def _sanitize_for_font(text: str, font: ImageFont.ImageFont) -> str:
-    cleaned_chars = []
-    for ch in text:
-        if ch in ("\n", "\r", "\t", " "):
-            cleaned_chars.append(ch)
-            continue
-        try:
-            bbox = font.getbbox(ch)
-            if (bbox[2] - bbox[0]) > 0 or (bbox[3] - bbox[1]) > 0:
-                cleaned_chars.append(ch)
-        except Exception:
-            pass
-    return "".join(cleaned_chars)
 
 
 def draw_centered_text(draw: ImageDraw.ImageDraw, cx: int, cy: int, text: str, font: ImageFont.ImageFont, fill) -> None:
@@ -552,8 +559,6 @@ def _wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.Image
     for para in paragraphs:
         clean_para = para.strip()
         if not clean_para:
-            if lines:
-                lines.append("")
             continue
 
         words = clean_para.split()
@@ -571,10 +576,16 @@ def _wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.Image
         if cur_line:
             lines.append(cur_line)
 
-    return lines if lines else [text.strip()]
+    if not lines:
+        fallback = text.strip()
+        for i in range(0, len(fallback), 24):
+            lines.append(fallback[i:i + 24])
+    return lines
 
 
 async def build_confession_card_file(confession_text: str) -> discord.File:
+    await asyncio.to_thread(ensure_font_file_exists)
+
     bg_path = (CONFESSION_BG_IMAGE or "").strip()
     if bg_path and os.path.exists(bg_path):
         try:
@@ -587,40 +598,37 @@ async def build_confession_card_file(confession_text: str) -> discord.File:
     w, h = img.size
     draw = ImageDraw.Draw(img, "RGBA")
 
-    # منطقة الصندوق الداكن الأوسط في الصورة
     box_x0 = int(w * 0.16)
     box_y0 = int(h * 0.21)
     box_x1 = int(w * 0.84)
     box_y1 = int(h * 0.77)
 
-    # طبقة تظليل خفيفة داخل الصندوق لزيادة وضوح النص العريض
     draw.rounded_rectangle(
         [box_x0, box_y0, box_x1, box_y1],
         radius=int(min(w, h) * 0.03),
-        fill=(14, 15, 18, 130),
+        fill=(14, 15, 18, 150),
     )
 
-    inner_w = max(160, int((box_x1 - box_x0) * 0.86))
-    inner_h = max(140, int((box_y1 - box_y0) * 0.84))
+    inner_w = max(180, int((box_x1 - box_x0) * 0.85))
+    inner_h = max(160, int((box_y1 - box_y0) * 0.82))
     box_cx = (box_x0 + box_x1) // 2
     box_cy = (box_y0 + box_y1) // 2
 
-    base_font = load_font(54, bold=True)
-    safe_text = _sanitize_for_font(confession_text, base_font).strip()
-    if not safe_text:
-        safe_text = re.sub(r"[^\w\s\u0600-\u06FF]", "", confession_text).strip() or confession_text.strip()
+    raw_clean = (confession_text or "").strip() or "اعتراف"
 
-    chosen_font = base_font
-    wrapped_lines = _wrap_text_lines(draw, safe_text, chosen_font, inner_w)
+    chosen_font = load_font(44, bold=True)
+    wrapped_lines = _wrap_text_lines(draw, raw_clean, chosen_font, inner_w)
 
-    for font_size in range(54, 22, -4):
+    for font_size in range(52, 20, -4):
         test_font = load_font(font_size, bold=True)
-        test_lines = _wrap_text_lines(draw, safe_text, test_font, inner_w)
+        test_lines = _wrap_text_lines(draw, raw_clean, test_font, inner_w)
         line_step = int(font_size * 1.45)
         total_h = len(test_lines) * line_step
         max_w = max(
-            draw.textbbox((0, 0), _shape_text_for_canvas(ln), font=test_font)[2]
-            - draw.textbbox((0, 0), _shape_text_for_canvas(ln), font=test_font)[0]
+            (
+                draw.textbbox((0, 0), _shape_text_for_canvas(ln), font=test_font)[2]
+                - draw.textbbox((0, 0), _shape_text_for_canvas(ln), font=test_font)[0]
+            )
             for ln in test_lines
         )
         if total_h <= inner_h and max_w <= inner_w:
@@ -628,10 +636,12 @@ async def build_confession_card_file(confession_text: str) -> discord.File:
             wrapped_lines = test_lines
             break
     else:
-        chosen_font = load_font(26, bold=True)
-        wrapped_lines = _wrap_text_lines(draw, safe_text, chosen_font, inner_w)
+        chosen_font = load_font(24, bold=True)
+        wrapped_lines = _wrap_text_lines(draw, raw_clean, chosen_font, inner_w)
 
-    font_sz = getattr(chosen_font, "size", 36)
+    font_sz = getattr(chosen_font, "size", 32)
+    if font_sz < 16:
+        font_sz = 32
     line_step = int(font_sz * 1.45)
     total_text_h = len(wrapped_lines) * line_step
     start_y = box_cy - total_text_h // 2
@@ -646,8 +656,7 @@ async def build_confession_card_file(confession_text: str) -> discord.File:
         lx = box_cx - lw // 2
         ly = start_y + idx * line_step + (line_step - lh) // 2 - bbox[1]
 
-        # ظل خفيف عريض لقراءة واضحة فوق أي خلفية
-        draw.text((lx + 2, ly + 2), rendered_line, fill=(0, 0, 0, 220), font=chosen_font)
+        draw.text((lx + 2, ly + 2), rendered_line, fill=(0, 0, 0, 230), font=chosen_font)
         draw.text((lx, ly), rendered_line, fill=(255, 255, 255, 255), font=chosen_font)
 
     rgb_img = img.convert("RGB")
@@ -2467,6 +2476,8 @@ async def on_ready() -> None:
     reminders_store = load_reminders_data()
     staff_monitoring_store = load_staff_monitoring_data()
 
+    await asyncio.to_thread(ensure_font_file_exists)
+
     bot.add_view(ZajelPanelView())
     bot.add_view(AdminControlPanelView())
 
@@ -3758,7 +3769,7 @@ async def remove_one_warning_command(ctx: commands.Context, member=None) -> None
     await ctx.send(f"تم تحديث تحذيرات {target.mention} في {warnings_channel.mention} لتصبح ({new_count}).")
 
 
-@bot.command(name="الغاء التحذيرات", aliases=["الغاء_التحذيرات", "الغاءتحذيرات", "إلغاء التحذيرات", "إلغاء_التحذيرات", "إلغاءتحذيرات"])
+@bot.command(name="الغاء التحذيرات", aliases=["الغاء_التحذيرات", "الغاءتحذيرات", "إلغاء التحذيرات", "إلغاء_التحذير", "إلغاءتحذيرات"])
 @commands.guild_only()
 @is_management_or_high_staff_check()
 async def clear_all_warnings_command(ctx: commands.Context, member=None) -> None:
