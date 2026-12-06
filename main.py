@@ -53,7 +53,7 @@ EMOJI_FONT_URL = "https://github.com/googlefonts/noto-emoji/raw/main/fonts/NotoC
 
 IMAGE_URL_PATTERN = re.compile(r"(https?://\S+\.(?:png|jpe?g|webp|gif)(?:\?\S*)?)", re.IGNORECASE)
 EMOJI_CHAR_PATTERN = re.compile(
-    r"([\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF]+)"
+    r"([\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF\uFE0F\u200D]+)"
 )
 
 LOG_SLOT_DEFINITIONS = {
@@ -498,7 +498,8 @@ async def _send_management_movement_log(
 
 def _download_asset_sync(url: str, dest_path: str) -> str:
     try:
-        data = urllib.request.urlopen(url, timeout=12).read()
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        data = urllib.request.urlopen(req, timeout=12).read()
         if data and len(data) > 10000:
             with open(dest_path, "wb") as f:
                 f.write(data)
@@ -538,13 +539,13 @@ def load_emoji_font(size: int):
     emoji_candidates = [
         EMOJI_FONT_FILE,
         "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
-        "/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf",
     ]
     for path in emoji_candidates:
         if path and os.path.exists(path):
             try:
-                return ImageFont.truetype(path, size=size)
-            except OSError:
+                f = ImageFont.truetype(path, size=size)
+                return f
+            except Exception:
                 continue
     return None
 
@@ -567,7 +568,9 @@ def _split_text_and_emojis(text: str) -> list:
     for m in EMOJI_CHAR_PATTERN.finditer(text):
         if m.start() > last:
             parts.append(("text", text[last:m.start()]))
-        parts.append(("emoji", m.group(1)))
+        tok = m.group(1).replace("\uFE0F", "").replace("\u200D", "").strip()
+        if tok:
+            parts.append(("emoji", tok))
         last = m.end()
     if last < len(text):
         parts.append(("text", text[last:]))
@@ -589,14 +592,17 @@ def _measure_mixed_line(
         if kind == "emoji" and emoji_font is not None:
             try:
                 ebbox = draw.textbbox((0, 0), content, font=emoji_font)
-                ew = max(f_sz, ebbox[2] - ebbox[0])
-                eh = max(f_sz, ebbox[3] - ebbox[1])
-                total_w += ew + 4
-                max_h = max(max_h, eh)
-                continue
+                ew = ebbox[2] - ebbox[0]
+                eh = ebbox[3] - ebbox[1]
+                if ew > 0 and eh > 0:
+                    total_w += min(ew, int(f_sz * 1.4)) + 4
+                    max_h = max(max_h, min(eh, int(f_sz * 1.4)))
+                    continue
             except Exception:
                 pass
         rendered = _shape_text_for_canvas(content)
+        if not rendered:
+            continue
         bbox = draw.textbbox((0, 0), rendered, font=text_font)
         tw = max(0, bbox[2] - bbox[0])
         th = max(f_sz, bbox[3] - bbox[1])
@@ -623,21 +629,25 @@ def _draw_mixed_line_centered(
         if kind == "emoji" and emoji_font is not None:
             try:
                 ebbox = draw.textbbox((0, 0), content, font=emoji_font)
-                ew = max(f_sz, ebbox[2] - ebbox[0])
-                eh = max(f_sz, ebbox[3] - ebbox[1])
-                ey = line_top_y + (line_h - eh) // 2 - ebbox[1]
-                draw.text((cur_x, ey), content, font=emoji_font, embedded_color=True)
-                cur_x += ew + 4
-                continue
+                ew = ebbox[2] - ebbox[0]
+                eh = ebbox[3] - ebbox[1]
+                if ew > 0 and eh > 0:
+                    ey = line_top_y + (line_h - eh) // 2 - ebbox[1]
+                    draw.text((cur_x, ey), content, font=emoji_font, embedded_color=True)
+                    cur_x += min(ew, int(f_sz * 1.4)) + 4
+                    continue
             except Exception:
                 pass
 
         rendered = _shape_text_for_canvas(content)
+        if not rendered:
+            continue
         bbox = draw.textbbox((0, 0), rendered, font=text_font)
         tw = bbox[2] - bbox[0]
         th = bbox[3] - bbox[1]
         ty = line_top_y + (line_h - th) // 2 - bbox[1]
-        draw.text((cur_x + 2, ty + 2), rendered, fill=(0, 0, 0, 235), font=text_font)
+        for ox, oy in [(-2, 0), (2, 0), (0, -2), (0, 2), (2, 2)]:
+            draw.text((cur_x + ox, ty + oy), rendered, fill=(0, 0, 0, 220), font=text_font)
         draw.text((cur_x, ty), rendered, fill=(255, 255, 255, 255), font=text_font)
         cur_x += tw
 
