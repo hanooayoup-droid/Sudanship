@@ -495,7 +495,9 @@ async def _send_management_movement_log(
 def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     candidates = [
         "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf" if bold else "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/fonts-arabeyes/ae_AlMohanad.ttf",
         "arial.ttf",
     ]
@@ -518,6 +520,21 @@ def _shape_text_for_canvas(text: str) -> str:
         except Exception:
             pass
     return text
+
+
+def _sanitize_for_font(text: str, font: ImageFont.ImageFont) -> str:
+    cleaned_chars = []
+    for ch in text:
+        if ch in ("\n", "\r", "\t", " "):
+            cleaned_chars.append(ch)
+            continue
+        try:
+            bbox = font.getbbox(ch)
+            if (bbox[2] - bbox[0]) > 0 or (bbox[3] - bbox[1]) > 0:
+                cleaned_chars.append(ch)
+        except Exception:
+            pass
+    return "".join(cleaned_chars)
 
 
 def draw_centered_text(draw: ImageDraw.ImageDraw, cx: int, cy: int, text: str, font: ImageFont.ImageFont, fill) -> None:
@@ -580,7 +597,7 @@ async def build_confession_card_file(confession_text: str) -> discord.File:
     draw.rounded_rectangle(
         [box_x0, box_y0, box_x1, box_y1],
         radius=int(min(w, h) * 0.03),
-        fill=(14, 15, 18, 120),
+        fill=(14, 15, 18, 130),
     )
 
     inner_w = max(160, int((box_x1 - box_x0) * 0.86))
@@ -588,13 +605,18 @@ async def build_confession_card_file(confession_text: str) -> discord.File:
     box_cx = (box_x0 + box_x1) // 2
     box_cy = (box_y0 + box_y1) // 2
 
-    chosen_font = load_font(56, bold=True)
-    wrapped_lines = _wrap_text_lines(draw, confession_text, chosen_font, inner_w)
+    base_font = load_font(54, bold=True)
+    safe_text = _sanitize_for_font(confession_text, base_font).strip()
+    if not safe_text:
+        safe_text = re.sub(r"[^\w\s\u0600-\u06FF]", "", confession_text).strip() or confession_text.strip()
 
-    for font_size in range(56, 23, -4):
+    chosen_font = base_font
+    wrapped_lines = _wrap_text_lines(draw, safe_text, chosen_font, inner_w)
+
+    for font_size in range(54, 22, -4):
         test_font = load_font(font_size, bold=True)
-        test_lines = _wrap_text_lines(draw, confession_text, test_font, inner_w)
-        line_step = int(font_size * 1.42)
+        test_lines = _wrap_text_lines(draw, safe_text, test_font, inner_w)
+        line_step = int(font_size * 1.45)
         total_h = len(test_lines) * line_step
         max_w = max(
             draw.textbbox((0, 0), _shape_text_for_canvas(ln), font=test_font)[2]
@@ -607,10 +629,10 @@ async def build_confession_card_file(confession_text: str) -> discord.File:
             break
     else:
         chosen_font = load_font(26, bold=True)
-        wrapped_lines = _wrap_text_lines(draw, confession_text, chosen_font, inner_w)
+        wrapped_lines = _wrap_text_lines(draw, safe_text, chosen_font, inner_w)
 
     font_sz = getattr(chosen_font, "size", 36)
-    line_step = int(font_sz * 1.42)
+    line_step = int(font_sz * 1.45)
     total_text_h = len(wrapped_lines) * line_step
     start_y = box_cy - total_text_h // 2
 
@@ -625,7 +647,7 @@ async def build_confession_card_file(confession_text: str) -> discord.File:
         ly = start_y + idx * line_step + (line_step - lh) // 2 - bbox[1]
 
         # ظل خفيف عريض لقراءة واضحة فوق أي خلفية
-        draw.text((lx + 2, ly + 2), rendered_line, fill=(0, 0, 0, 210), font=chosen_font)
+        draw.text((lx + 2, ly + 2), rendered_line, fill=(0, 0, 0, 220), font=chosen_font)
         draw.text((lx, ly), rendered_line, fill=(255, 255, 255, 255), font=chosen_font)
 
     rgb_img = img.convert("RGB")
