@@ -937,13 +937,6 @@ class ZajelPhotoRecipientModal(discord.ui.Modal, title="إرسال صورة عب
         required=True,
         max_length=100,
     )
-    caption_input = discord.ui.TextInput(
-        label="تعليق مع الصورة (اختياري)",
-        style=discord.TextStyle.paragraph,
-        placeholder="اكتب تعليقاً أو اتركه فارغاً...",
-        required=False,
-        max_length=1000,
-    )
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         guild = interaction.guild
@@ -959,10 +952,8 @@ class ZajelPhotoRecipientModal(discord.ui.Modal, title="إرسال صورة عب
             await interaction.response.send_message("لم يتم العثور على العضو المحدد في السيرفر.", ephemeral=True)
             return
 
-        caption_txt = (self.caption_input.value or "").strip()
-
         await interaction.response.send_message(
-            f"اختر صورتك من المعرض وأرسلها هنا في القناة خلال 90 ثانية لإرسالها إلى {target.mention} (وسيتم حذفها من الشات فوراً بعد الإرسال).",
+            "أرسل صورتك هنا في القناة خلال 90 ثانية لإرسالها (وسيتم حذفها من الشات فوراً بعد الإرسال).",
             ephemeral=True,
         )
 
@@ -971,9 +962,7 @@ class ZajelPhotoRecipientModal(discord.ui.Modal, title="إرسال صورة عب
             await interaction.followup.send("انتهى الوقت ولم يتم استلام صورة.", ephemeral=True)
             return
 
-        clean_caption = _format_clean_body(caption_txt) if caption_txt else "وصلك صورة عبر زاجل 🤍"
         dm_embed = discord.Embed(
-            description=f"## {clean_caption}",
             color=discord.Color.dark_theme(),
             timestamp=discord.utils.utcnow(),
         )
@@ -1010,14 +999,14 @@ class ZajelPhotoRecipientModal(discord.ui.Modal, title="إرسال صورة عب
                     kind_label="صورة زاجل",
                     sender=interaction.user,
                     recipient=target,
-                    body_text=caption_txt or "صورة مرفقة",
+                    body_text="صورة مرسلة",
                     image_url=image_url,
                     discord_file=discord_file,
                 )
 
             await interaction.followup.send("تم إرسال الصورة بنجاح.", ephemeral=True)
         except (discord.Forbidden, discord.HTTPException):
-            await interaction.followup.send("حسابه مغلق خاص ولا يمكن إرسال الصورة له.", ephemeral=True)
+            await interaction.followup.send("الخاص مغلق ولا يمكن إرسال الصورة.", ephemeral=True)
 
 
 class ZajelSendModal(discord.ui.Modal):
